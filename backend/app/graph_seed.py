@@ -1,7 +1,7 @@
 """Reviewed HelioWorks facts. Sync: docker compose exec backend python -m app.graph_seed"""
 
-from typing import TypedDict
-from uuid import NAMESPACE_URL, uuid5
+from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from langchain_core.documents import Document
 from neo4j import ManagedTransaction, Session
@@ -17,29 +17,27 @@ RELATION_TYPES = {
     "APPROVES": ("Department", "Policy"), "OWNS_CONTRACT": ("Department", "Vendor"),
 }
 
-EDGE_ENDPOINTS = dict.fromkeys(RELATION_TYPES, ("Entity", "Entity")) | {
-    "CONTAINS": ("Document", "Chunk"), "NEXT_CHUNK": ("Chunk", "Chunk"), "SUPPORTED_BY": ("Entity", "Document"),
-}
-
-
-class Evidence(TypedDict):
-    source_id: str
+class Evidence(NamedTuple):
+    source: str
     quote: str
     chunk_id: str
 
 
-class Node(TypedDict):
-    id: str
+@dataclass
+class Node:
     label: str
-    properties: dict[str, str | int | list[str]]
+    attributes: dict[str, str | int]
+    evidence: list[Evidence] = field(default_factory=list)
+
+    def properties(self, identity: str, dataset: str) -> dict[str, str | int | list[str]]:
+        return {**self.attributes, "id": identity, "dataset": dataset, **proof_properties(self.evidence)}
 
 
-class Edge(TypedDict):
-    id: str
-    start: str
-    type: str
-    end: str
-    properties: dict[str, str | int | list[str]]
+# Keys are the identities used by MERGE. Structural links need no properties.
+Nodes = dict[str, Node]
+Link = tuple[str, str, str]
+Edges = dict[Link, list[Evidence]]
+
 
 # id, label, source, properties. Quotes identify actual supporting chunks, not whole documents.
 NODES: list[tuple[str, str, str, dict[str, str | int]]] = [
@@ -122,181 +120,152 @@ RELATIONSHIPS: list[tuple[str, str, str, str, str]] = [
 ]
 
 
-def edge_record(start: str, kind: str, end: str, dataset: str, source: str) -> Edge:
-    edge_id = str(uuid5(NAMESPACE_URL, f"{dataset}:{start}:{kind}:{end}"))
-    return {"id": edge_id, "start": start, "type": kind, "end": end,
-            "properties": {"id": edge_id, "dataset": dataset, "source_id": source}}
-
-
-def document_graph(documents: list[Document], chunk_ids: list[str], dataset: str = DATASET) -> tuple[list[Node], list[Edge]]:
-    if len(documents) != len(chunk_ids):
-        raise ValueError("Every chunk needs its original vector point id.")
-    nodes: dict[str, Node] = {}
-    edges: list[Edge] = []
+def document_graph(documents: list[Document], chunk_ids: list[str], dataset: str = DATASET) -> tuple[Nodes, Edges]:
+    nodes: Nodes = {}
+    edges: Edges = {}
     sequences: dict[str, list[tuple[int, str]]] = {}
-    for document, chunk_id in zip(documents, chunk_ids):
+    for document, chunk_id in zip(documents, chunk_ids, strict=True):
         metadata = document.metadata
         source, index = metadata["source"], metadata["chunk"]
         doc_id = "document:" + (f'upload:{metadata["document_id"]}' if dataset == UPLOAD_DATASET else source)
-        if chunk_id in nodes or not isinstance(index, int) or index < 0 or not document.page_content.strip():
-            raise ValueError("Invalid or duplicate chunk.")
-        common = {"dataset": dataset, "source_id": source, "source": source, "document_id": metadata["document_id"]}
         if doc_id not in nodes:
-            properties = {**common, "id": doc_id}
-            for field in ("filename", "title", "total_pages", "author", "subject", "creator", "producer",
-                          "creationdate", "moddate", "keywords", "format", "trapped"):
-                if isinstance(metadata.get(field), (str, int)):
-                    properties[field] = metadata[field]
-            nodes[doc_id] = {"id": doc_id, "label": "Document", "properties": properties}
-        row = {**common, "id": chunk_id, "chunk": index, "text": document.page_content}
-        for field in ("page", "page_label", "section", "sheet"):
-            if isinstance(metadata.get(field), (str, int)):
-                row[field] = metadata[field]
-        nodes[chunk_id] = {"id": chunk_id, "label": "Chunk", "properties": row}
-        edges.append(edge_record(doc_id, "CONTAINS", chunk_id, dataset, source))
-        sequences.setdefault(source, []).append((index, chunk_id))
-    for source, chunks in sequences.items():
-        chunks.sort()
-        for position, (index, chunk_id) in enumerate(chunks):
+            attributes = {"source": source, "document_id": metadata["document_id"]}
+            for key in ("filename", "title", "total_pages", "author", "subject", "creator", "producer",
+                        "creationdate", "moddate", "keywords", "format", "trapped"):
+                if isinstance(metadata.get(key), (str, int)):
+                    attributes[key] = metadata[key]
+            nodes[doc_id] = Node("Document", attributes)
+        if not chunk_id or ":" in chunk_id or chunk_id in nodes or not isinstance(index, int) or index < 0 or not document.page_content.strip():
+            raise ValueError("Invalid or duplicate chunk.")
+        attributes = {"chunk": index, "text": document.page_content}
+        for key in ("page", "page_label", "section", "sheet"):
+            if isinstance(metadata.get(key), (str, int)):
+                attributes[key] = metadata[key]
+        nodes[chunk_id] = Node("Chunk", attributes)
+        edges[doc_id, "CONTAINS", chunk_id] = []
+        sequences.setdefault(doc_id, []).append((index, chunk_id))
+    for chunks in sequences.values():
+        previous = None
+        for position, (index, chunk_id) in enumerate(sorted(chunks)):
             if index != position:
                 raise ValueError("Chunk numbers must start at zero and be consecutive.")
-            if position > 0:
-                edges.append(edge_record(chunks[position - 1][1], "NEXT_CHUNK", chunk_id, dataset, source))
-    return list(nodes.values()), edges
-
-
-def resolve_evidence(source: str, quote: str, chunks: dict[str, list[tuple[str, str]]]) -> list[Evidence]:
-    evidence: list[Evidence] = []
-    if quote.strip():
-        for text, chunk_id in chunks.get(source, []):
-            if quote in text:
-                evidence.append({"source_id": source, "quote": quote, "chunk_id": chunk_id})
-    if not evidence:
-        raise ValueError(f"No exact supporting chunk in {source}: {quote}")
-    return evidence
-
-
-def set_evidence(record: Node | Edge, evidence: list[Evidence]) -> None:
-    properties = record["properties"]
-    # Aligned lists store each original source/quote/chunk tuple in Neo4j properties.
-    properties["evidence_sources"] = [item["source_id"] for item in evidence]
-    properties["quotes"] = [item["quote"] for item in evidence]
-    properties["chunk_ids"] = [item["chunk_id"] for item in evidence]
-    properties["source_id"] = evidence[0]["source_id"]
-    properties["quote"] = evidence[0]["quote"]
-
-
-def seed_graph() -> tuple[list[Node], list[Edge]]:
-    documents, chunk_ids = seed_chunks()
-    nodes, edges = document_graph(documents, chunk_ids)
-    chunks: dict[str, list[tuple[str, str]]] = {}
-    for document, chunk_id in zip(documents, chunk_ids):
-        chunks.setdefault(document.metadata["source"], []).append((document.page_content, chunk_id))
-
-    entities: dict[str, Node] = {}
-    records: dict[str, Edge] = {}
-    proofs: dict[str, list[Evidence]] = {}
-    descriptions: dict[str, list[str]] = {}
-    for entity_id, label, source, declared in NODES:
-        if label not in LABELS:
-            raise ValueError(f"Unknown entity label: {label}.")
-        attributes = dict(declared)
-        quote = str(attributes.pop("quote"))
-        name = str(attributes["name"])
-        detail = attributes.get("purpose") or attributes.get("role") or attributes.get("service") or attributes.get("root_cause")
-        description = str(attributes.pop("description", f"{name}: {detail}" if detail else f"{name} ({label.lower()})"))
-        variants = descriptions.setdefault(entity_id, [])
-        if description not in variants:
-            variants.append(description)
-        node = entities.setdefault(entity_id, {"id": entity_id, "label": label, "properties": {"id": entity_id, "dataset": DATASET}})
-        if node["label"] != label:
-            raise ValueError(f"Conflicting labels for {entity_id}.")
-        properties = node["properties"]
-        for key, value in attributes.items():
-            if key in properties and properties[key] != value:
-                raise ValueError(f"Conflicting {key} for {entity_id}.")
-            properties[key] = value
-        evidence = resolve_evidence(source, quote, chunks)
-        support = edge_record(entity_id, "SUPPORTED_BY", "document:" + source, DATASET, source)
-        records[support["id"]] = support
-        for identity in (entity_id, support["id"]):
-            saved = proofs.setdefault(identity, [])
-            for item in evidence:
-                if item not in saved:
-                    saved.append(item)
-
-    for start, kind, end, source, quote in RELATIONSHIPS:
-        if kind not in RELATION_TYPES or start not in entities or end not in entities:
-            raise ValueError(f"Invalid business relationship: {start} {kind} {end}.")
-        if (entities[start]["label"], entities[end]["label"]) != RELATION_TYPES[kind]:
-            raise ValueError(f"Incompatible relationship endpoints: {start} {kind} {end}.")
-        edge = edge_record(start, kind, end, DATASET, source)
-        records[edge["id"]] = edge
-        saved = proofs.setdefault(edge["id"], [])
-        for item in resolve_evidence(source, quote, chunks):
-            if item not in saved:
-                saved.append(item)
-
-    for entity_id, node in entities.items():
-        node["properties"]["description"] = "; ".join(descriptions[entity_id])
-        set_evidence(node, proofs[entity_id])
-        nodes.append(node)
-    for edge in records.values():
-        set_evidence(edge, proofs[edge["id"]])
-        edges.append(edge)
+            if previous is not None:
+                edges[previous, "NEXT_CHUNK", chunk_id] = []
+            previous = chunk_id
     return nodes, edges
 
 
-def write_graph(tx: ManagedTransaction, nodes: list[Node], edges: list[Edge], dataset: str) -> int:
-    node_groups: dict[str, list[Node]] = {}
-    edge_groups: dict[str, list[Edge]] = {}
-    for node in nodes:
-        if node["label"] not in LABELS | {"Document", "Chunk"} or node["properties"]["dataset"] != dataset:
-            raise ValueError("Invalid node label or dataset.")
-        node_groups.setdefault(node["label"], []).append(node)
-    for edge in edges:
-        if edge["type"] not in EDGE_ENDPOINTS or edge["properties"]["dataset"] != dataset:
-            raise ValueError("Invalid relationship type or dataset.")
-        edge_groups.setdefault(edge["type"], []).append(edge)
+def add_evidence(evidence: list[Evidence], source: str, quote: str, chunks: dict[str, list[tuple[str, str]]]) -> None:
+    found = False
+    for text, chunk_id in chunks.get(source, []):
+        if quote.strip() and quote in text:
+            found = True
+            item = Evidence(source, quote, chunk_id)
+            if item not in evidence:
+                evidence.append(item)
+    if not found:
+        raise ValueError(f"No exact supporting chunk in {source}: {quote}")
+
+
+def seed_graph() -> tuple[Nodes, Edges]:
+    documents, ids = seed_chunks()
+    nodes, edges = document_graph(documents, ids)
+    chunks: dict[str, list[tuple[str, str]]] = {}
+    for doc, chunk_id in zip(documents, ids):
+        chunks.setdefault(doc.metadata["source"], []).append((doc.page_content, chunk_id))
+
+    for identity, label, source, declared in NODES:
+        if label not in LABELS or not identity.startswith(label.lower() + ":"):
+            raise ValueError(f"Invalid label or ID for {identity}.")
+        node = nodes.setdefault(identity, Node(label, {}))
+        for key, value in declared.items():
+            if key in ("description", "quote"):
+                continue
+            if key in node.attributes and node.attributes[key] != value:
+                raise ValueError(f"Conflicting {key} for {identity}.")
+            node.attributes[key] = value
+        name = declared["name"]
+        detail = declared.get("purpose") or declared.get("role") or declared.get("service") or declared.get("root_cause")
+        description = str(declared.get("description", f"{name}: {detail}" if detail else f"{name} ({label.lower()})"))
+        existing = str(node.attributes.get("description", ""))
+        if description != existing and description not in existing.split("; "):
+            node.attributes["description"] = f"{existing}; {description}" if existing else description
+        add_evidence(node.evidence, source, str(declared["quote"]), chunks)
+        edges[identity, "SUPPORTED_BY", "document:" + source] = []
+
+    for start, kind, end, source, quote in RELATIONSHIPS:
+        if start not in nodes or end not in nodes or RELATION_TYPES.get(kind) != (nodes[start].label, nodes[end].label):
+            raise ValueError(f"Invalid business relationship: {start} {kind} {end}.")
+        add_evidence(edges.setdefault((start, kind, end), []), source, quote, chunks)
+    return nodes, edges
+
+
+def proof_properties(evidence: list[Evidence]) -> dict[str, list[str]]:
+    # Neo4j can store lists of strings as properties, but not lists of records.
+    if not evidence:
+        return {}
+    return {"evidence_sources": [item.source for item in evidence], "quotes": [item.quote for item in evidence],
+            "chunk_ids": [item.chunk_id for item in evidence]}
+
+
+def write_graph(tx: ManagedTransaction, nodes: Nodes, edges: Edges, dataset: str) -> int:
+    node_batches: dict[str, list[dict]] = {}
+    link_batches: dict[tuple[str, str, str], list[dict]] = {}
+    for identity, node in nodes.items():
+        if node.label not in LABELS and node.label not in ("Document", "Chunk"):
+            raise ValueError(f"Unknown node label: {node.label}.")
+        node_batches.setdefault(node.label, []).append(node.properties(identity, dataset))
+    for (start, kind, end), evidence in edges.items():
+        endpoints = nodes[start].label, nodes[end].label
+        if kind == "SUPPORTED_BY":
+            valid = endpoints[0] in LABELS and endpoints[1] == "Document"
+        elif kind == "CONTAINS":
+            valid = endpoints == ("Document", "Chunk")
+        elif kind == "NEXT_CHUNK":
+            valid = endpoints == ("Chunk", "Chunk")
+        else:
+            valid = endpoints == RELATION_TYPES.get(kind) and bool(evidence)
+        if not valid:
+            raise ValueError(f"Invalid relationship: {start} {kind} {end}.")
+        row = {"start": start, "end": end, "proof": proof_properties(evidence)}
+        link_batches.setdefault((endpoints[0], kind, endpoints[1]), []).append(row)
 
     created = 0
-    # Write the Document first to serialize relationship MERGEs for concurrent uploads of that document.
-    for label in ("Document", "Chunk", *sorted(LABELS)):
-        if label not in node_groups:
-            continue
-        base = label if label in ("Document", "Chunk") else "Entity"
-        query = f"UNWIND $rows AS row MERGE (n:{base} {{id: row.id}}) SET n:{label} SET n = row.properties"
-        created += tx.run(query, rows=node_groups[label]).consume().counters.nodes_created
-    for kind, rows in edge_groups.items():
-        start, end = EDGE_ENDPOINTS[kind]
-        query = (
-            f"UNWIND $rows AS row MATCH (a:{start} {{id: row.start, dataset: $dataset}}), "
-            f"(b:{end} {{id: row.end, dataset: $dataset}}) "
-            f"MERGE (a)-[r:{kind} {{id: row.id}}]->(b) SET r = row.properties"
-        )
+    # document_graph inserts the owner first. Its write lock serializes uploads of the same file.
+    for label, rows in node_batches.items():
+        query = f"UNWIND $rows AS row MERGE (n:{label} {{id: row.id, dataset: $dataset}}) SET n = row"
+        created += tx.run(query, rows=rows, dataset=dataset).consume().counters.nodes_created
+    for (start_label, kind, end_label), rows in link_batches.items():
+        query = (f"UNWIND $rows AS row MATCH (a:{start_label} {{id: row.start, dataset: $dataset}}), "
+                 f"(b:{end_label} {{id: row.end, dataset: $dataset}}) "
+                 f"MERGE (a)-[r:{kind} {{dataset: $dataset}}]->(b) SET r = row.proof SET r.dataset = $dataset")
         created += tx.run(query, rows=rows, dataset=dataset).consume().counters.relationships_created
     return created
 
 
-def write_seed(tx: ManagedTransaction, nodes: list[Node], edges: list[Edge]) -> None:
+def write_seed(tx: ManagedTransaction, nodes: Nodes, edges: Edges) -> None:
     write_graph(tx, nodes, edges, DATASET)
-    node_ids = [node["id"] for node in nodes]
-    edge_ids = [edge["id"] for edge in edges]
-    tx.run("MATCH ()-[r]->() WHERE r.dataset = $dataset AND NOT r.id IN $ids DELETE r", dataset=DATASET, ids=edge_ids).consume()
-    tx.run("MATCH (n) WHERE n.dataset = $dataset AND NOT n.id IN $ids DETACH DELETE n", dataset=DATASET, ids=node_ids).consume()
+    tx.run("MATCH (a)-[r {dataset: $dataset}]->(b) WHERE NOT [a.id, type(r), b.id] IN $links DELETE r",
+           dataset=DATASET, links=list(edges)).consume()
+    tx.run("MATCH (n {dataset: $dataset}) WHERE n.id IS NULL OR NOT n.id IN $ids DETACH DELETE n", dataset=DATASET, ids=list(nodes)).consume()
+    # Existing seed nodes already have their concrete label. Keep their identity and connections.
+    tx.run("MATCH (n:Entity {dataset: $dataset}) REMOVE n:Entity", dataset=DATASET).consume()
 
 
-def ensure_constraints(session: Session) -> None:
-    for label in ("Entity", "Document", "Chunk"):
+def ensure_constraints(session: Session, dataset: str) -> None:
+    labels = ["Document", "Chunk"]
+    if dataset == DATASET:
+        labels.extend(sorted(LABELS))
+    for label in labels:
         session.run(f"CREATE CONSTRAINT {label.lower()}_id IF NOT EXISTS FOR (n:{label}) REQUIRE n.id IS UNIQUE").consume()
 
 
-def write_upload(tx: ManagedTransaction, nodes: list[Node], edges: list[Edge], ids: list[str]) -> bool:
+def write_upload(tx: ManagedTransaction, nodes: Nodes, edges: Edges, doc_id: str, ids: list[str]) -> bool:
     created = write_graph(tx, nodes, edges, UPLOAD_DATASET)
     obsolete = tx.run(
         "MATCH (d:Document {id: $id, dataset: $dataset})-[:CONTAINS]->(c:Chunk {dataset: $dataset}) "
         "WHERE NOT c.id IN $ids DETACH DELETE c",
-        id=nodes[0]["id"], dataset=UPLOAD_DATASET, ids=ids,
+        id=doc_id, dataset=UPLOAD_DATASET, ids=ids,
     ).consume().counters.nodes_deleted
     return bool(created or obsolete)
 
@@ -305,9 +274,12 @@ def sync_upload(documents: list[Document], ids: list[str]) -> bool:
     from app.graph import graph_driver, graph_session
 
     nodes, edges = document_graph(documents, ids, UPLOAD_DATASET)
+    doc_ids = [key for key, node in nodes.items() if node.label == "Document"]
+    if len(doc_ids) != 1:
+        raise ValueError("An upload must contain chunks from one document.")
     with graph_driver() as driver, graph_session(driver) as session:
-        ensure_constraints(session)
-        return session.execute_write(write_upload, nodes, edges, ids)
+        ensure_constraints(session, UPLOAD_DATASET)
+        return session.execute_write(write_upload, nodes, edges, doc_ids[0], ids)
 
 
 def sync_seed() -> dict[str, int]:
@@ -315,11 +287,11 @@ def sync_seed() -> dict[str, int]:
 
     nodes, edges = seed_graph()
     with graph_driver() as driver, graph_session(driver) as session:
-        ensure_constraints(session)
+        ensure_constraints(session, DATASET)
         session.execute_write(write_seed, nodes, edges)
     counts = {"entities": 0, "documents": 0, "chunks": 0, "relationships": len(edges)}
-    for node in nodes:
-        key = {"Document": "documents", "Chunk": "chunks"}.get(node["label"], "entities")
+    for node in nodes.values():
+        key = {"Document": "documents", "Chunk": "chunks"}.get(node.label, "entities")
         counts[key] += 1
     return counts
 

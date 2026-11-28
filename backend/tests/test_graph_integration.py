@@ -28,6 +28,18 @@ class Neo4jIntegrationTests(unittest.TestCase):
                 nodes, edges = graph_seed.seed_graph()
                 original, original_ids = rag.seed_chunks()
                 document_count = len(list(rag.SEED_DIR.rglob("*.md")))
+                # A previous installation has a second business label, relationship UUIDs and duplicate source fields.
+                legacy = session.run(
+                    "CREATE (:Chunk {dataset:$seed}), (p:Entity:Person {id:'person:nora-varga', dataset:$seed}), "
+                    "(d:Entity:Department {id:'department:it', dataset:$seed}), "
+                    "(p)-[r:WORKS_IN {id:'old-link', dataset:$seed}]->(d), "
+                    "(u:Document {id:'document:upload:legacy', document_id:'legacy', source:'uploads/legacy/note.txt', "
+                    "filename:'note.txt', dataset:$uploads}), (c:Chunk {id:'legacy-chunk', text:'Approved budget.', "
+                    "chunk:0, source:'uploads/legacy/note.txt', document_id:'legacy', dataset:$uploads}), "
+                    "(u)-[:CONTAINS {id:'old-contains', dataset:$uploads}]->(c) "
+                    "RETURN elementId(p) AS person, elementId(r) AS link",
+                    seed=graph_seed.DATASET, uploads=graph_seed.UPLOAD_DATASET).single()
+                self.assertFalse(graph.graph_status()["ready"])
                 first = graph_seed.sync_seed()
                 before = session.run("MATCH (n) RETURN n.id AS id, properties(n) AS properties ORDER BY id").data()
                 edges_before = session.run("MATCH (a)-[r]->(b) RETURN a.id AS start, b.id AS end, type(r) AS kind, properties(r) AS properties ORDER BY start, kind, end").data()
@@ -36,6 +48,29 @@ class Neo4jIntegrationTests(unittest.TestCase):
                 self.assertEqual(session.run("MATCH (a)-[r]->(b) RETURN a.id AS start, b.id AS end, type(r) AS kind, properties(r) AS properties ORDER BY start, kind, end").data(), edges_before)
                 self.assertEqual(first, {"entities": len({item[0] for item in graph_seed.NODES}), "documents": document_count, "chunks": len(original), "relationships": len(edges)})
                 self.assertTrue(graph.graph_status()["ready"])
+
+                migrated = session.run(
+                    "MATCH (p:Person {id:'person:nora-varga'})-[r:WORKS_IN]->(:Department) "
+                    "RETURN elementId(p) AS person, elementId(r) AS link, labels(p) AS labels, r.id AS old_id, r.quotes AS quotes"
+                ).single()
+                self.assertEqual((migrated["person"], migrated["link"]), (legacy["person"], legacy["link"]))
+                self.assertEqual(migrated["labels"], ["Person"])
+                self.assertIsNone(migrated["old_id"])
+                self.assertEqual(len(migrated["quotes"]), 2)
+                for identity, node in nodes.items():
+                    if node.label in graph_seed.LABELS:
+                        plan = graph.CypherPlan(operation="entity", entity_id=identity)
+                        _, references, missing = graph.graph_context(plan)
+                        self.assertIsNone(missing)
+                        self.assertEqual({r["source"] for r in references}, {e.source for e in node.evidence})
+                legacy_doc = Document(page_content="Approved budget.", metadata={"source": "uploads/legacy/note.txt",
+                                      "document_id": "legacy", "filename": "note.txt", "chunk": 0})
+                _, references, missing = graph.retrieve_upload("budget", "note.txt", 4)
+                self.assertIsNone(missing)
+                self.assertEqual(references[0]["reference"], "uploads/legacy/note.txt#0")
+                self.assertFalse(graph_seed.sync_upload([legacy_doc], ["legacy-chunk"]))
+                stored = session.run("MATCH (:Document)-[r:CONTAINS]->(c:Chunk {id:'legacy-chunk'}) RETURN c.source AS old_source, r.id AS old_id, c.text AS text").single()
+                self.assertEqual(stored.data(), {"old_source": None, "old_id": None, "text": "Approved budget."})
 
                 text = (ROOT / "backend/graph.cypher").read_text(encoding="utf-8")
                 lines = []
@@ -92,7 +127,7 @@ class Neo4jIntegrationTests(unittest.TestCase):
                 with patch.object(graph_seed, "seed_chunks", return_value=(original + fixture, original_ids + fixture_ids)):
                     graph_seed.sync_seed()
                     graph_seed.sync_seed()
-                sequence = session.run("MATCH (a:Chunk)-[r:NEXT_CHUNK]->(b:Chunk) WHERE a.source = 'test/sequence.md' RETURN a.chunk AS start, b.chunk AS end ORDER BY start").data()
+                sequence = session.run("MATCH (:Document {source: 'test/sequence.md'})-[:CONTAINS]->(a:Chunk)-[:NEXT_CHUNK]->(b:Chunk) RETURN a.chunk AS start, b.chunk AS end ORDER BY start").data()
                 expected = []
                 for index in range(len(fixture) - 1):
                     expected.append({"start": index, "end": index + 1})
@@ -106,12 +141,11 @@ class Neo4jIntegrationTests(unittest.TestCase):
                     metadata = {"source": "uploads/fixture/sequence.md", "document_id": "fixture", "filename": "sequence.md",
                                 "chunk": index, "kind": "upload", "page": index}
                     uploaded.append(Document(page_content=document.page_content, metadata=metadata))
-                graph_seed.sync_upload(uploaded, fixture_ids)
                 with ThreadPoolExecutor(max_workers=2) as workers:
                     first_write = workers.submit(graph_seed.sync_upload, uploaded, fixture_ids)
                     second_write = workers.submit(graph_seed.sync_upload, uploaded, fixture_ids)
-                    self.assertFalse(first_write.result(timeout=15))
-                    self.assertFalse(second_write.result(timeout=15))
+                    self.assertCountEqual([first_write.result(timeout=15), second_write.result(timeout=15)], [True, False])
+                self.assertFalse(graph_seed.sync_upload(uploaded, fixture_ids))
                 self.assertEqual(graph_seed.sync_seed(), first)
                 record = session.run(
                     "MATCH (d:Document {dataset: $dataset})-[:CONTAINS]->(c:Chunk)-[r:NEXT_CHUNK]->(:Chunk) "

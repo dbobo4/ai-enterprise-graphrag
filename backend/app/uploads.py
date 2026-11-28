@@ -2,7 +2,6 @@ from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from uuid import NAMESPACE_URL, uuid5
 from zipfile import ZipFile
 
 from langchain_core.documents import Document
@@ -12,7 +11,7 @@ from qdrant_client import models
 from typing_extensions import TypedDict
 
 from app.graph_seed import sync_upload
-from app.rag import client, ensure_collection, indexed_ids, store, text_splitter
+from app.rag import chunk_id, sync_points, text_splitter
 
 UPLOAD_DIR = Path("/app/data/uploads")
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
@@ -27,6 +26,10 @@ class UploadResult(TypedDict):
 
 
 class UploadError(ValueError):
+    pass
+
+
+class UploadExtractionError(RuntimeError):
     pass
 
 
@@ -139,31 +142,7 @@ def saved_upload(name: str, content: bytes, document_id: str) -> tuple[Path, lis
         return directory / name, documents
 
 
-def index_upload(documents: list[Document], ids: list[str]) -> bool:
-    scope = models.Filter(must=[
-        models.FieldCondition(key="metadata.kind", match=models.MatchValue(value="upload")),
-        models.FieldCondition(key="metadata.document_id", match=models.MatchValue(value=documents[0].metadata["document_id"])),
-    ])
-    with closing(client()) as db:
-        ensure_collection(db)
-        existing = indexed_ids(db, scope)
-        missing = []
-        missing_ids = []
-        for document, point_id in zip(documents, ids):
-            if point_id not in existing:
-                missing.append(document)
-                missing_ids.append(point_id)
-        obsolete = existing - set(ids)
-        if missing or obsolete:
-            vectors = store(db)
-            if missing:
-                vectors.add_documents(documents=missing, ids=missing_ids)
-            if obsolete:
-                vectors.delete(ids=sorted(obsolete))
-        return bool(missing or obsolete)
-
-
-def upload_document(filename: str, content: bytes) -> UploadResult:
+def upload_document(filename: str, content: bytes, *, extract_graph: bool = False) -> UploadResult:
     name = safe_filename(filename)
     if not content:
         raise UploadError("The document is empty.")
@@ -175,10 +154,21 @@ def upload_document(filename: str, content: bytes) -> UploadResult:
     ids: list[str] = []
     for index, document in enumerate(documents):
         document.metadata.update({"source": source, "document_id": document_id, "filename": path.name, "chunk": index, "kind": "upload"})
-        digest = sha256(document.page_content.encode("utf-8")).hexdigest()
-        ids.append(str(uuid5(NAMESPACE_URL, f"upload:{document_id}:{index}:{digest}")))
+        ids.append(chunk_id(f"upload:{document_id}", index, document.page_content))
 
-    vector_changed = index_upload(documents, ids)
+    scope = models.Filter(must=[
+        models.FieldCondition(key="metadata.kind", match=models.MatchValue(value="upload")),
+        models.FieldCondition(key="metadata.document_id", match=models.MatchValue(value=document_id)),
+    ])
+    added, removed = sync_points(documents, ids, scope)
     graph_changed = sync_upload(documents, ids)
+    extracted = False
+    if extract_graph:
+        from app.extraction import sync_extracted_upload
+
+        try:
+            extracted = sync_extracted_upload(documents, ids)["changed"]
+        except Exception as exc:
+            raise UploadExtractionError("The document is available in Vector RAG and Reviewed Graph RAG. Retry to build its local graph.") from exc
     return {"filename": path.name, "document_id": document_id, "source": source, "chunks": len(documents),
-            "unchanged": not vector_changed and not graph_changed}
+            "unchanged": added == 0 and removed == 0 and not graph_changed and not extracted}

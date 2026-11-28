@@ -239,31 +239,20 @@ class CorpusTests(unittest.TestCase):
 
     def test_entity_and_relationship_quotes_resolve_to_precise_chunks_and_neighbours(self):
         nodes, edges = graph_seed.seed_graph()
-        chunks, entities = {}, {}
-        for node in nodes:
-            if node["label"] == "Chunk":
-                chunks[node["id"]] = node
-            elif node["label"] in graph_seed.LABELS:
-                entities[node["id"]] = node
+        owners = {end: nodes[start].attributes["source"] for start, kind, end in edges if kind == "CONTAINS"}
+        entities = [node for node in nodes.values() if node.label in graph_seed.LABELS]
         self.assertEqual(len(entities), 34)
-        for record in list(entities.values()) + edges:
-            proof = record["properties"]
-            if "quotes" not in proof:
-                continue
-            self.assertTrue(proof["chunk_ids"])
-            for source, quote, chunk_id in zip(proof["evidence_sources"], proof["quotes"], proof["chunk_ids"], strict=True):
-                chunk = chunks[chunk_id]["properties"]
-                self.assertEqual(chunk["source"], source)
-                self.assertIn(quote, chunk["text"])
-        next_edges = []
-        for edge in edges:
-            if edge["type"] == "NEXT_CHUNK":
-                first = chunks[edge["start"]]["properties"]
-                second = chunks[edge["end"]]["properties"]
-                self.assertEqual(first["source"], second["source"])
-                self.assertEqual(first["chunk"] + 1, second["chunk"])
-                next_edges.append(edge)
-        self.assertEqual(len(next_edges), len(chunks) - 34)
+        for proof in [node.evidence for node in entities] + list(edges.values()):
+            for source, quote, identity in proof:
+                self.assertEqual(owners[identity], source)
+                self.assertIn(quote, nodes[identity].attributes["text"])
+        next_count = 0
+        for start, kind, end in edges:
+            if kind == "NEXT_CHUNK":
+                self.assertEqual(owners[start], owners[end])
+                self.assertEqual(nodes[start].attributes["chunk"] + 1, nodes[end].attributes["chunk"])
+                next_count += 1
+        self.assertEqual(next_count, len(owners) - 34)
         assignments = set()
         for start, kind, end, _, _ in graph_seed.RELATIONSHIPS:
             if kind == "SUPPLIES":
@@ -276,20 +265,15 @@ class CorpusTests(unittest.TestCase):
 
     def test_repeated_entities_and_edges_keep_all_original_evidence(self):
         nodes, edges = graph_seed.seed_graph()
-        people = []
-        employment = []
-        for node in nodes:
-            if node["id"] == "person:nora-varga":
-                people.append(node["properties"])
-        for edge in edges:
-            if edge["start"] == "person:nora-varga" and edge["type"] == "WORKS_IN":
-                employment.append(edge["properties"])
-        self.assertEqual((len(people), len(employment)), (1, 1))
+        person = nodes["person:nora-varga"]
+        employment = edges["person:nora-varga", "WORKS_IN", "department:it"]
         sources = ["people/roles.md", "emails/atlas-window.md"]
-        self.assertEqual(people[0]["evidence_sources"], sources)
-        self.assertEqual(employment[0]["evidence_sources"], sources)
-        self.assertIn("From: Nóra Varga, IT.", employment[0]["quotes"])
-        self.assertNotIn(people[0]["description"], people[0]["quotes"])
+        self.assertEqual([item.source for item in person.evidence], sources)
+        self.assertEqual([item.source for item in employment], sources)
+        self.assertIn("From: Nóra Varga, IT.", [item.quote for item in employment])
+        self.assertNotIn(person.attributes["description"], [item.quote for item in person.evidence])
+        self.assertEqual(len(nodes), 238)
+        self.assertEqual(len(edges), 377)
 
     def test_an_inexact_business_quote_fails_seed_build(self):
         start, kind, end, source, quote = graph_seed.RELATIONSHIPS[0]
@@ -346,7 +330,7 @@ class SeedSyncTests(unittest.TestCase):
             with patch.object(rag, "seed_chunks", return_value=(updated, ids)), patch.object(rag, "store", return_value=tracked):
                 result = rag.index_seed()
                 self.assertEqual(result["embedded_now"], 2)
-                self.assertEqual(rag.indexed_seed_ids(db), set(ids))
+                self.assertEqual(rag.indexed_ids(db, rag.SEED_FILTER), set(ids))
                 self.assertTrue(rag.corpus_status()["seed_ready"])
                 self.assertTrue(rag.index_seed()["unchanged"])
             self.assertFalse(rag.corpus_status()["seed_ready"])
@@ -359,21 +343,23 @@ class SeedSyncTests(unittest.TestCase):
         class Transaction:
             def __init__(self):
                 self.nodes = {"foreign": {"id": "foreign", "dataset": "other"}, "obsolete": {"id": "obsolete", "dataset": graph_seed.DATASET}}
-                self.edges = {"foreign-edge": {"id": "foreign-edge", "dataset": "other"}, "obsolete-edge": {"id": "obsolete-edge", "dataset": graph_seed.DATASET}}
+                self.edges = {("external", "LINK", "foreign"): {"dataset": "other"}, ("obsolete", "LINK", "old"): {"dataset": graph_seed.DATASET}}
 
             def run(self, query, **parameters):
                 if "MERGE (n:" in query:
                     for row in parameters["rows"]:
-                        self.nodes[row["id"]] = deepcopy(row["properties"])
+                        self.nodes[row["id"]] = {**row, "dataset": parameters["dataset"]}
                 elif "MERGE (a)-[r:" in query:
                     for row in parameters["rows"]:
                         assert row["start"] in self.nodes and row["end"] in self.nodes
-                        self.edges[row["id"]] = deepcopy(row["properties"])
-                else:
+                        kind = query.split("MERGE (a)-[r:")[1].split(" ")[0]
+                        self.edges[row["start"], kind, row["end"]] = {**row["proof"], "dataset": parameters["dataset"]}
+                elif "DELETE" in query:
                     records = self.edges if "DELETE r" in query else self.nodes
+                    keep = parameters["links"] if "DELETE r" in query else parameters["ids"]
                     obsolete = []
                     for key, value in records.items():
-                        if value["dataset"] == parameters["dataset"] and key not in parameters["ids"]:
+                        if value["dataset"] == parameters["dataset"] and key not in keep:
                             obsolete.append(key)
                     for key in obsolete:
                         del records[key]
@@ -391,12 +377,12 @@ class SeedSyncTests(unittest.TestCase):
         self.assertEqual((tx.nodes, tx.edges), first)
         self.assertEqual(len(tx.nodes), len(nodes) + 1)
         self.assertEqual(len(tx.edges), len(edges) + 1)
-        target = nodes[0]["id"]
+        target = next(iter(nodes))
         tx.nodes[target]["obsolete_property"] = True
         graph_seed.write_seed(tx, nodes, edges)
         self.assertNotIn("obsolete_property", tx.nodes[target])
         self.assertIn("foreign", tx.nodes)
-        self.assertIn("foreign-edge", tx.edges)
+        self.assertIn(("external", "LINK", "foreign"), tx.edges)
 
 
 class EvaluationModeTests(unittest.TestCase):

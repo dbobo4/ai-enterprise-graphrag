@@ -6,10 +6,13 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call, patch
 
+import httpx
 from fastapi.testclient import TestClient
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
+from langchain_core.exceptions import OutputParserException
 from langchain_core.runnables import RunnableLambda
+from langchain_openai import ChatOpenAI
 from pydantic import ValidationError
 from qdrant_client import QdrantClient, models
 
@@ -79,6 +82,50 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(VENDOR.page_content, inputs["context"])
         self.assertIn(PROJECT.page_content, inputs["context"])
 
+    async def test_sdk_structured_plan_error_retries_once_then_uses_only_verified_plan(self):
+        invalid_plan = {"steps": [{"question": "Who leads {previous_answer}?", "uses_previous": True}]}
+        replies = iter([invalid_plan, PLAN, PROJECT_FACT, LEADER_FACT])
+        requests = []
+
+        def complete(request):
+            self.assertEqual(request.url.path, "/v1/chat/completions")
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, json={
+                "id": "offline-completion", "object": "chat.completion", "created": 1, "model": "gpt-6-luna",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": json.dumps(next(replies))}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 10, "total_tokens": 15},
+            })
+
+        calls = {"llm": 0, "vector_searches": 0, "graph_queries": 0}
+        self.retriever.ainvoke.side_effect = [[VENDOR], [PROJECT]]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(complete)) as transport:
+            model = ChatOpenAI(model="gpt-6-luna", api_key="offline-test-key", base_url="https://offline.invalid/v1",
+                               max_retries=0, use_responses_api=False, http_async_client=transport)
+            with patch.object(chat, "chat_model", return_value=model):
+                documents, complete = await chat.multi_step_documents("ClearID leader?", self.retriever, calls=calls)
+
+        self.assertTrue(complete)
+        self.assertEqual(documents, [VENDOR, PROJECT])
+        self.assertEqual(calls, {"llm": 4, "vector_searches": 2, "graph_queries": 0})
+        self.assertEqual(self.retriever.ainvoke.await_args_list, [call("Which project uses ClearID?"), call("Who leads Project Bridge?")])
+        self.assertNotIn("previous plan was invalid", requests[0]["messages"][0]["content"])
+        self.assertIn("previous plan was invalid", requests[1]["messages"][0]["content"])
+        self.assertTrue(all(request["response_format"]["json_schema"]["strict"] for request in requests))
+
+    async def test_planner_caps_parser_retry_without_repeating_runtime_errors(self):
+        for error, attempts in ((OutputParserException("bad model output"), 2), (RuntimeError("service unavailable"), 1)):
+            with self.subTest(error=type(error).__name__):
+                planner = Mock(side_effect=error)
+                model = Mock()
+                model.with_structured_output.return_value = RunnableLambda(planner)
+                calls = {"llm": 0, "vector_searches": 0, "graph_queries": 0}
+                with patch.object(chat, "chat_model", return_value=model), self.assertRaises(type(error)):
+                    await chat.multi_step_documents("ClearID leader?", self.retriever, calls=calls)
+                self.assertEqual(planner.call_count, attempts)
+                self.assertEqual(calls, {"llm": attempts, "vector_searches": 0, "graph_queries": 0})
+        self.retriever.ainvoke.assert_not_awaited()
+
     async def test_failed_extraction_retries_once_then_uses_only_verified_value(self):
         fabricated = {**PROJECT_FACT, "value": "Project Atlas"}
         self.use_plan(facts=[fabricated, PROJECT_FACT, LEADER_FACT])
@@ -107,7 +154,8 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.retriever.ainvoke.await_count, 2)
 
     async def test_absent_structured_extraction_retries_once_and_preserves_unverified_sources(self):
-        for facts, complete in (([None, PROJECT_FACT, LEADER_FACT], True), ([None, None], False)):
+        missing = {"value": None, "reference": None, "quote": None}
+        for facts, complete in (([None, PROJECT_FACT, LEADER_FACT], True), ([None, missing], False)):
             with self.subTest(complete=complete):
                 self.use_plan(facts=facts)
                 self.retriever.ainvoke.side_effect = [[VENDOR], [PROJECT]]
@@ -117,6 +165,21 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(documents, [VENDOR, PROJECT] if complete else [VENDOR])
                 self.assertEqual(calls["llm"], 4 if complete else 3)
                 self.assertEqual(calls["vector_searches"], 2 if complete else 1)
+        self.answer_chain.assert_not_called()
+
+    async def test_extractor_propagates_final_structured_error_after_one_retry(self):
+        for first_result in (None, {**PROJECT_FACT, "value": "Invented Project"}):
+            with self.subTest(first_result=first_result):
+                parsed = Mock(side_effect=[first_result, OutputParserException("bad extraction output")])
+                model = Mock()
+                model.with_structured_output.side_effect = [RunnableLambda(lambda inputs: PLAN), RunnableLambda(parsed)]
+                self.retriever.ainvoke.reset_mock()
+                calls = {"llm": 0, "vector_searches": 0, "graph_queries": 0}
+                with patch.object(chat, "chat_model", return_value=model), self.assertRaises(OutputParserException):
+                    await chat.multi_step_documents("ClearID leader?", self.retriever, calls=calls)
+                self.assertEqual(parsed.call_count, 2)
+                self.assertEqual(calls, {"llm": 3, "vector_searches": 1, "graph_queries": 0})
+                self.retriever.ainvoke.assert_awaited_once_with("Which project uses ClearID?")
         self.answer_chain.assert_not_called()
 
     async def test_maximum_steps_are_bounded_and_duplicate_chunks_are_not_repeated(self):
@@ -222,7 +285,7 @@ class StreamApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disconnect_during_response_closes_the_iterator(self):
         closed = []
-        async def events(*args):
+        async def events(*args, **kwargs):
             try:
                 yield {"type": "sources", "sources": [], "top_k": 4}
                 yield {"type": "token", "text": "Partial"}
@@ -238,7 +301,7 @@ class StreamApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(closed)
 
     async def test_sse_preserves_partial_tokens_and_sanitizes_errors(self):
-        async def events(*args):
+        async def events(*args, **kwargs):
             yield {"type": "sources", "sources": [], "top_k": 4}
             yield {"type": "token", "text": "Tamás\nFekete"}
             raise RuntimeError("private error details")
@@ -255,7 +318,7 @@ class StreamApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("no-transform", response.headers["cache-control"])
 
     async def test_http_modes_and_successful_sse_sequence(self):
-        async def events(question, k, mode):
+        async def events(question, k, mode, *, filename=None):
             yield {"type": "sources", "sources": [], "top_k": k}
             yield {"type": "token", "text": "Answer"}
             yield {"type": "done"}
@@ -267,7 +330,7 @@ class StreamApiTests(unittest.IsolatedAsyncioTestCase):
                 for frame in response.text.strip().split("\n\n"):
                     messages.append(json.loads(frame.removeprefix("data: ")))
                 self.assertEqual([message["type"] for message in messages], ["sources", "token", "done"])
-                stream.assert_called_with("ClearID project?", 4, mode)
+                stream.assert_called_with("ClearID project?", 4, mode, filename=None)
             self.assertEqual(client.post("/api/chat/stream", json={"question": "ClearID project?", "mode": "agent"}).status_code, 422)
             self.assertEqual(stream.call_count, 2)
 

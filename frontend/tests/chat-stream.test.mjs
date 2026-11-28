@@ -12,7 +12,7 @@ test("search selection sends the correct backend mode and keeps streaming source
     calls.push({ path, options });
     return response([frames([sources, { type: "token", text: "Answer" }, done])]);
   });
-  for (const [system, mode, expected] of [["vector", "standard", "standard"], ["vector", "multi-step", "multi-step"], ["graph", "multi-step", "graph"]]) {
+  for (const [system, mode, expected] of [["vector", "standard", "standard"], ["vector", "multi-step", "multi-step"], ["graph", "multi-step", "graph"], ["local-graph", "multi-step", "local-graph"]]) {
     const signal = new AbortController().signal;
     const received = [];
     await readChatStream(await requestChat("Who leads Bridge?", system, mode, signal), event => received.push(event), signal);
@@ -25,6 +25,22 @@ test("search selection sends the correct backend mode and keeps streaming source
   }
   await requestChat("What was approved?", "graph", "standard", new AbortController().signal, "minutes.md");
   assert.deepEqual(JSON.parse(calls.at(-1).options.body), { question: "What was approved?", top_k: 4, mode: "graph", filename: "minutes.md" });
+  await requestChat("What was approved?", "local-graph", "standard", new AbortController().signal, "minutes.md");
+  assert.deepEqual(JSON.parse(calls.at(-1).options.body), { question: "What was approved?", top_k: 4, mode: "local-graph" });
+});
+
+test("stream preserves only the supplied subgraph and rejects a link with a missing endpoint", async () => {
+  const subgraph = { nodes: [{ id: "person", label: "Person", name: "Tamás Fekete" }, { id: "bridge", label: "Project", name: "Bridge" }],
+    edges: [{ start: "person", kind: "LEADS", end: "bridge" }] };
+  const retrieval = { anchors: 2, candidate_nodes: 7, candidate_edges: 5, ranked_nodes: 5, ranked_edges: 4,
+    used_nodes: 2, used_edges: 1, context_tokens: 80, top_k_limited: true, token_budget_limited: true };
+  const events = [{ ...sources, subgraph, retrieval }, done];
+  const received = [];
+  const signal = new AbortController().signal;
+  await readChatStream(response([frames(events)]), event => received.push(event), signal);
+  assert.deepEqual(received, events);
+  const invalid = { ...sources, subgraph: { ...subgraph, nodes: subgraph.nodes.slice(0, 1) } };
+  await assert.rejects(readChatStream(response([frames([invalid, done])]), () => {}, signal), /Invalid chat subgraph edge/);
 });
 
 function frames(events, newline = "\n") {

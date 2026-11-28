@@ -81,7 +81,6 @@ class UploadTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         self.stack.enter_context(patch.object(self.db, "close"))
         self.stack.enter_context(patch.object(uploads, "UPLOAD_DIR", self.root))
-        self.stack.enter_context(patch.object(uploads, "client", return_value=self.db))
         self.stack.enter_context(patch.object(rag, "client", return_value=self.db))
         self.graph_nodes = {}
         self.graph_edges = {}
@@ -96,10 +95,8 @@ class UploadTests(unittest.TestCase):
     def save_graph(self, documents, ids):
         nodes, edges = graph_seed.document_graph(documents, ids, graph_seed.UPLOAD_DATASET)
         before = (len(self.graph_nodes), len(self.graph_edges))
-        for node in nodes:
-            self.graph_nodes[node["id"]] = node
-        for edge in edges:
-            self.graph_edges[edge["id"]] = edge
+        self.graph_nodes.update(nodes)
+        self.graph_edges.update(edges)
         return before != (len(self.graph_nodes), len(self.graph_edges))
 
     def test_all_six_formats_are_loaded_saved_and_indexed(self):
@@ -121,9 +118,11 @@ class UploadTests(unittest.TestCase):
                     self.assertNotIn("FORMULA_MUST_NOT_RUN", point.payload["page_content"])
                     self.assertEqual(point.payload["metadata"]["source"], result["source"])
                     self.assertEqual(point.payload["metadata"]["kind"], "upload")
-                    chunk = self.graph_nodes[str(point.id)]["properties"]
+                    chunk = self.graph_nodes[str(point.id)].attributes
                     self.assertEqual(chunk["text"], point.payload["page_content"])
-                    self.assertEqual(chunk["source"], result["source"])
+                    owner = "document:upload:" + result["document_id"]
+                    self.assertIn((owner, "CONTAINS", str(point.id)), self.graph_edges)
+                    self.assertEqual(self.graph_nodes[owner].attributes["source"], result["source"])
                     for key in ("page", "sheet"):
                         if key in point.payload["metadata"]:
                             self.assertEqual(chunk[key], point.payload["metadata"][key])
@@ -139,6 +138,18 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(len(self.embeddings.calls), calls)
         self.assertEqual(self.db.count(rag.COLLECTION).count, first["chunks"])
         self.assertEqual(len(list((self.root / first["document_id"]).iterdir())), 1)
+
+    def test_opt_in_graph_build_changes_an_existing_upload_only_once(self):
+        file = {"file": ("notes.txt", TEXT.encode())}
+        self.assertEqual(self.client.post("/api/ingest/upload", files=file).status_code, 200)
+        with patch("app.extraction.sync_extracted_upload", side_effect=[RuntimeError("private"), {"changed": True}, {"changed": False}]) as extract:
+            failed = self.client.post("/api/ingest/upload", files=file, data={"extract_graph": "true"})
+            self.assertEqual(failed.status_code, 502)
+            self.assertIn("Retry to build its local graph", failed.json()["detail"])
+            self.assertNotIn("private", failed.text)
+            self.assertFalse(self.client.post("/api/ingest/upload", files=file, data={"extract_graph": "true"}).json()["unchanged"])
+            self.assertTrue(self.client.post("/api/ingest/upload", files=file, data={"extract_graph": "true"}).json()["unchanged"])
+            self.assertEqual(extract.call_count, 3)
 
     def test_same_filename_with_different_content_has_distinct_sources(self):
         first = uploads.upload_document("notes.txt", b"First document")
@@ -172,7 +183,7 @@ class UploadTests(unittest.TestCase):
         process.assert_not_called()
 
     def test_index_failure_is_sanitized_and_manual_reupload_recovers(self):
-        with patch.object(uploads, "store", side_effect=ValueError("private backend details")):
+        with patch.object(rag, "store", side_effect=ValueError("private backend details")):
             response = self.client.post("/api/ingest/upload", files={"file": ("notes.txt", TEXT.encode())})
         self.assertEqual(response.status_code, 502)
         self.assertNotIn("private backend details", response.text)
@@ -182,24 +193,26 @@ class UploadTests(unittest.TestCase):
 
     def test_partial_index_is_completed_without_reindexing_existing_chunks(self):
         content = ("Longer document content. " * 100).encode()
+        rag.ensure_collection(self.db)
+        vectors = rag.store(self.db)
         def fail_after_first_chunk(documents, ids):
-            rag.store(self.db).add_documents(documents=documents[:1], ids=ids[:1])
+            vectors.add_documents(documents=documents[:1], ids=ids[:1])
             raise RuntimeError("Interrupted")
         interrupted = Mock()
         interrupted.add_documents.side_effect = fail_after_first_chunk
-        with patch.object(uploads, "store", return_value=interrupted):
+        with patch.object(rag, "store", return_value=interrupted):
             with self.assertRaises(RuntimeError):
                 uploads.upload_document("long.txt", content)
         existing, _ = self.db.scroll(rag.COLLECTION)
         self.assertEqual(len(existing), 1)
-        resumed = Mock(wraps=rag.store(self.db))
-        with patch.object(uploads, "store", return_value=resumed):
+        resumed = Mock(wraps=vectors)
+        with patch.object(rag, "store", return_value=resumed):
             result = uploads.upload_document("long.txt", content)
         added_ids = resumed.add_documents.call_args.kwargs["ids"]
         self.assertNotIn(str(existing[0].id), added_ids)
         self.assertEqual(len(added_ids), result["chunks"] - 1)
         self.assertEqual(self.db.count(rag.COLLECTION).count, result["chunks"])
-        self.assertEqual({node_id for node_id, node in self.graph_nodes.items() if node["label"] == "Chunk"},
+        self.assertEqual({node_id for node_id, node in self.graph_nodes.items() if node.label == "Chunk"},
                          {str(point.id) for point in self.db.scroll(rag.COLLECTION)[0]})
 
     def test_graph_failure_is_visible_and_retry_repairs_it_without_embedding_again(self):
@@ -238,7 +251,7 @@ class UploadTests(unittest.TestCase):
         points, _ = self.db.scroll(rag.COLLECTION)
         self.assertEqual(len(points), 1)
         self.assertNotEqual(str(points[0].id), obsolete)
-        self.assertEqual(self.graph_nodes[str(points[0].id)]["properties"]["text"], content.decode())
+        self.assertEqual(self.graph_nodes[str(points[0].id)].attributes["text"], content.decode())
 
     def test_parallel_first_publication_keeps_one_complete_file_and_stable_ids(self):
         barrier = Barrier(2, timeout=5)
@@ -250,7 +263,7 @@ class UploadTests(unittest.TestCase):
                 barrier.wait()
             return original(path)
 
-        with patch.object(uploads, "read_chunks", side_effect=read_chunks), patch.object(uploads, "index_upload", return_value=True) as index:
+        with patch.object(uploads, "read_chunks", side_effect=read_chunks), patch.object(uploads, "sync_points", return_value=(1, 0)) as index:
             with ThreadPoolExecutor(max_workers=2) as workers:
                 first = workers.submit(uploads.upload_document, "first.txt", content)
                 second = workers.submit(uploads.upload_document, "second.txt", content)

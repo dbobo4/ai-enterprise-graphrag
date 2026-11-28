@@ -1,8 +1,16 @@
 export type Source = { source: string; chunk: number; reference: string; snippet: string };
-export type SearchSystem = "vector" | "graph";
+export type SearchSystem = "vector" | "graph" | "local-graph";
 export type VectorMode = "standard" | "multi-step";
+export type GraphNode = { id: string; label: string; name: string };
+export type GraphEdge = { start: string; kind: string; end: string };
+export type Subgraph = { nodes: GraphNode[]; edges: GraphEdge[] };
+export type Retrieval = {
+  anchors: number; candidate_nodes: number; candidate_edges: number; ranked_nodes: number; ranked_edges: number;
+  used_nodes: number; used_edges: number; context_tokens: number; top_k_limited: boolean; token_budget_limited: boolean;
+};
+export type GraphEvidence = { subgraph?: Subgraph; retrieval?: Retrieval };
 export type ChatEvent =
-  | { type: "sources"; sources: Source[]; top_k: number }
+  | ({ type: "sources"; sources: Source[]; top_k: number } & GraphEvidence)
   | { type: "token"; text: string }
   | { type: "done" }
   | { type: "error"; message: string };
@@ -10,8 +18,45 @@ export type ChatEvent =
 export function requestChat(question: string, system: SearchSystem, mode: VectorMode, signal: AbortSignal, filename?: string) {
   return fetch("/api/chat/stream", {
     method: "POST", headers: { "Content-Type": "application/json" }, signal,
-    body: JSON.stringify({ question, top_k: 4, mode: system === "graph" ? "graph" : mode, filename: system === "graph" ? filename : undefined }),
+    body: JSON.stringify({ question, top_k: 4, mode: system === "vector" ? mode : system, filename: system === "graph" ? filename : undefined }),
   });
+}
+
+function decodeSubgraph(value: unknown): Subgraph {
+  if (!value || typeof value !== "object" || !("nodes" in value) || !Array.isArray(value.nodes) ||
+      !("edges" in value) || !Array.isArray(value.edges)) throw new Error("Invalid chat subgraph.");
+  const nodes: GraphNode[] = [];
+  const ids = new Set<string>();
+  for (const node of value.nodes as unknown[]) {
+    if (!node || typeof node !== "object" || !("id" in node) || typeof node.id !== "string" ||
+        !("label" in node) || typeof node.label !== "string" || !("name" in node) || typeof node.name !== "string" ||
+        ids.has(node.id)) throw new Error("Invalid chat subgraph node.");
+    ids.add(node.id);
+    nodes.push({ id: node.id, label: node.label, name: node.name });
+  }
+  const edges: GraphEdge[] = [];
+  for (const edge of value.edges as unknown[]) {
+    if (!edge || typeof edge !== "object" || !("start" in edge) || typeof edge.start !== "string" ||
+        !("kind" in edge) || typeof edge.kind !== "string" || !("end" in edge) || typeof edge.end !== "string" ||
+        !ids.has(edge.start) || !ids.has(edge.end)) throw new Error("Invalid chat subgraph edge.");
+    edges.push({ start: edge.start, kind: edge.kind, end: edge.end });
+  }
+  return { nodes, edges };
+}
+
+function decodeRetrieval(value: unknown): Retrieval {
+  if (!value || typeof value !== "object") throw new Error("Invalid chat retrieval.");
+  const fields = ["anchors", "candidate_nodes", "candidate_edges", "ranked_nodes", "ranked_edges",
+    "used_nodes", "used_edges", "context_tokens"] as const;
+  for (const field of fields) {
+    const count = (value as Record<string, unknown>)[field];
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 0) throw new Error("Invalid chat retrieval.");
+  }
+  if (!("top_k_limited" in value) || typeof value.top_k_limited !== "boolean" ||
+      !("token_budget_limited" in value) || typeof value.token_budget_limited !== "boolean") {
+    throw new Error("Invalid chat retrieval.");
+  }
+  return value as Retrieval;
 }
 
 function decodeEvent(data: string): ChatEvent {
@@ -31,7 +76,10 @@ function decodeEvent(data: string): ChatEvent {
       }
       sources.push({ source: item.source, chunk: item.chunk, reference: item.reference, snippet: item.snippet });
     }
-    return { type: "sources", sources, top_k: event.top_k };
+    const result: Extract<ChatEvent, { type: "sources" }> = { type: "sources", sources, top_k: event.top_k };
+    if ("subgraph" in event) result.subgraph = decodeSubgraph(event.subgraph);
+    if ("retrieval" in event) result.retrieval = decodeRetrieval(event.retrieval);
+    return result;
   }
   throw new Error("Invalid chat event.");
 }

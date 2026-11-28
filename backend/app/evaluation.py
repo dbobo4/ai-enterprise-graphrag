@@ -8,11 +8,13 @@ from time import perf_counter
 
 from anyio import to_thread
 from pydantic import TypeAdapter
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
+from langchain_core.callbacks import get_usage_metadata_callback
 
 from app.chat import answer_multi_step
-from app.contracts import Answer, Calls, EvidenceStatus, SearchMode, SeedManifest, Source
+from app.contracts import Answer, Calls, EvidenceStatus, Retrieval, SearchMode, SeedManifest, Source, Subgraph, TokenUsage
 from app.graph import graph_answer, graph_status
+from app.local_graph import local_answer, local_status
 from app.rag import answer, corpus_status, seed_manifest
 
 logger = logging.getLogger(__name__)
@@ -35,6 +37,9 @@ class Result(Question):
     note: str | None
     calls: Calls | None
     response_time_seconds: float
+    token_usage: NotRequired[TokenUsage]
+    subgraph: NotRequired[Subgraph]
+    retrieval: NotRequired[Retrieval]
 
 
 class Summary(TypedDict):
@@ -95,7 +100,7 @@ def summarize(results: list[Result]) -> Summary:
     response_time = 0.0
     incomplete = 0
     calls: Calls = {"llm": 0, "vector_searches": 0, "graph_queries": 0}
-    measured_calls = 0
+    measured_calls = False
     for result in results:
         if result["error"] is None:
             successful += 1
@@ -105,7 +110,7 @@ def summarize(results: list[Result]) -> Summary:
                 incomplete += 1
             work = result["calls"]
             if work is not None:
-                measured_calls += 1
+                measured_calls = True
                 calls["llm"] += work["llm"]
                 calls["vector_searches"] += work["vector_searches"]
                 calls["graph_queries"] += work["graph_queries"]
@@ -128,10 +133,20 @@ def run_evaluation(questions: list[Question], answer_question: Callable[[str, in
         }
         started = perf_counter()
         try:
-            response = answer_question(question["question"], 4)
-            retrieved = set()
-            for source in response["sources"]:
-                retrieved.add(source["source"])
+            with get_usage_metadata_callback() as usage:
+                response = answer_question(question["question"], 4)
+            if usage.usage_metadata:
+                totals: TokenUsage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+                for model in usage.usage_metadata.values():
+                    totals["input_tokens"] += model["input_tokens"]
+                    totals["output_tokens"] += model["output_tokens"]
+                    totals["total_tokens"] += model["total_tokens"]
+                result["token_usage"] = totals
+            if "subgraph" in response:
+                result["subgraph"] = response["subgraph"]
+            if "retrieval" in response:
+                result["retrieval"] = response["retrieval"]
+            retrieved = {source["source"] for source in response["sources"]}
             required = set(question["required_sources"])
             coverage = len(required & retrieved) / len(required)
             result["source_coverage"] = coverage
@@ -151,10 +166,7 @@ def run_evaluation(questions: list[Question], answer_question: Callable[[str, in
 
     categories = {}
     for category in ("local", "multi-hop", "global"):
-        category_results = []
-        for result in results:
-            if result["type"] == category:
-                category_results.append(result)
+        category_results = [result for result in results if result["type"] == category]
         categories[category] = summarize(category_results)
 
     return {"results": results, "summary": summarize(results), "categories": categories}
@@ -166,12 +178,13 @@ async def evaluate_corpus(questions: list[Question], system: SearchMode) -> Eval
 
 def evaluate_in_worker(questions: list[Question], system: SearchMode) -> EvaluationRun:
     manifest = seed_manifest()
-    if system == "graph":
+    if system in ("graph", "local-graph"):
+        graph_ready = local_status if system == "local-graph" else graph_status
         try:
-            ready = graph_status()["ready"]
+            ready = graph_ready()["ready"]
         except Exception as exc:
             raise EvaluationUnavailable("Graph search is unavailable.") from exc
-        respond = graph_answer
+        respond = local_answer if system == "local-graph" else graph_answer
     else:
         try:
             ready = corpus_status()["seed_ready"]

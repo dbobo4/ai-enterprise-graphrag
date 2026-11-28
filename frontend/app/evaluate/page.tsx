@@ -1,8 +1,9 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { canDownloadReport, coverage, evaluationModes, evaluationNames, evaluationReport, evidenceStatus, seconds, work,
+import { canDownloadReport, coverage, evaluationModes, evaluationNames, evaluationReport, evidenceStatus, seconds, tokens, work,
          type Evaluation, type EvaluationMode, type Evaluations, type Question } from "../evaluation-report";
+import { UsedGraph } from "../graph-evidence";
 
 export default function Evaluate() {
   const [questions, setQuestions] = useState<Question[]>([]);
@@ -41,7 +42,7 @@ export default function Evaluate() {
     const report = evaluationReport(evaluations);
     const url = URL.createObjectURL(new Blob([report], { type: "text/markdown;charset=utf-8" }));
     const link = document.createElement("a");
-    link.href = url; link.download = "baseline_answers.md"; link.click();
+    link.href = url; link.download = "evaluation-run.md"; link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
@@ -57,7 +58,7 @@ export default function Evaluate() {
   return (
     <main className="container">
       <h1>Evaluation</h1>
-      <p className="muted">Compare three searches on the same {questions.length || "built-in"} questions. Vector Standard retrieves four seed excerpts; Multi-step and Graph RAG can do more work.</p>
+      <p className="muted">Compare four search modes on the same {questions.length || "built-in"} questions. Each run uses the seed corpus.</p>
       <div className="evaluation-actions">{evaluationModes.map(system => <button key={system} onClick={() => runEvaluation(system)} disabled={running !== null}>
         {running === system ? `Running ${evaluationNames[system]}…` : `Run ${evaluationNames[system]}`}
       </button>)}
@@ -87,8 +88,10 @@ export default function Evaluate() {
               {item.error && <p className="evaluation-error" role="alert">{item.error}</p>}
               <p className="muted">Source coverage: {coverage(item.source_coverage)} · Response time: {seconds(item.response_time_seconds)}</p>
               <p className="muted">Evidence: {evidenceStatus(item.status)} · {work(item.calls)}</p>
+              {item.token_usage && <p className="muted">{tokens(item.token_usage)}</p>}
               {item.note && <p className="muted">{item.note}</p>}
               <p className="evaluation-answer">{item.answer ?? "No answer was returned."}</p>
+              <UsedGraph subgraph={item.subgraph} retrieval={item.retrieval} />
               <h3>Retrieved sources</h3>
               {item.sources.length ? <ul>{item.sources.map(source => <li key={source.reference}>
                 <strong>{source.reference}</strong><p className="muted">{source.snippet}</p>

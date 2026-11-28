@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, SecretStr, ValidationError
@@ -12,6 +13,11 @@ class Settings(BaseSettings):
     openai_chat_model: str = Field(default="gpt-6-luna", min_length=1)
     openai_embedding_model: Literal["text-embedding-3-small"] = "text-embedding-3-small"
     openai_cypher_model: str = Field(default="gpt-6.1-sol", min_length=1)
+    openai_extraction_model: str | None = Field(default=None, min_length=1)
+    extraction_cache_dir: Path = Path("/app/data/.extraction-cache")
+    local_graph_top_k: int = Field(default=4, ge=1, le=16)
+    local_graph_hops: int = Field(default=3, ge=1, le=3)
+    local_graph_token_budget: int = Field(default=3000, ge=256, le=12000)
     qdrant_url: str = Field(default="http://localhost:6333", min_length=1)
     neo4j_uri: str = Field(default="bolt://localhost:7687", min_length=1)
     neo4j_username: str = Field(default="neo4j", min_length=1)

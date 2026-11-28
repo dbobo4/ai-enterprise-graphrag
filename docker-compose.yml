@@ -18,6 +18,7 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
+      - extraction_cache:/app/data/.extraction-cache
       - ./data/seed:/app/data/seed:ro
       - ./data/uploads:/app/data/uploads
       - ./evaluation/questions.json:/app/evaluation/questions.json:ro
@@ -51,3 +52,4 @@ services:
 volumes:
   qdrant_data:
   neo4j_data:
+  extraction_cache:

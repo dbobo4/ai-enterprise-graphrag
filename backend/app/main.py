@@ -4,7 +4,7 @@ from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -13,8 +13,9 @@ from app.config import validate_startup
 from app.contracts import Answer, ErrorEvent, SearchMode
 from app.evaluation import EvaluationConflict, EvaluationRun, EvaluationUnavailable, Question, evaluate_corpus, load_questions
 from app.graph import graph_status
+from app.local_graph import local_status
 from app.rag import answer, corpus_status, index_seed
-from app.uploads import MAX_UPLOAD_BYTES, UploadError, UploadResult, upload_document
+from app.uploads import MAX_UPLOAD_BYTES, UploadError, UploadExtractionError, UploadResult, upload_document
 
 
 @asynccontextmanager
@@ -37,7 +38,7 @@ class StreamChatRequest(ChatRequest):
 
 
 class EvaluationRequest(BaseModel):
-    system: Literal["vector", "standard", "multi-step", "graph"] = "standard"
+    system: Literal["vector", "standard", "multi-step", "graph", "local-graph"] = "standard"
 
 
 @app.get("/api/health")
@@ -59,6 +60,14 @@ def graph() -> dict:
         return graph_status()
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Graph search is unavailable.") from exc
+
+
+@app.get("/api/local-graph")
+def local_graph() -> dict:
+    try:
+        return local_status()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Local graph search is unavailable.") from exc
 
 
 @app.get("/api/questions")
@@ -86,14 +95,18 @@ async def evaluate(inputs: Annotated[tuple[list[Question], SearchMode], Depends(
 
 
 @app.post("/api/ingest/upload")
-def ingest_upload(file: Annotated[UploadFile, File()]) -> UploadResult:
+def ingest_upload(file: Annotated[UploadFile, File()], extract_graph: Annotated[bool, Form()] = False) -> UploadResult:
     try:
         content = file.file.read(MAX_UPLOAD_BYTES + 1)
         if len(content) > MAX_UPLOAD_BYTES:
             raise HTTPException(status_code=413, detail="The document exceeds the 10 MB limit.")
+        if extract_graph:
+            return upload_document(file.filename or "", content, extract_graph=True)
         return upload_document(file.filename or "", content)
     except UploadError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except UploadExtractionError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except HTTPException:
         raise
     except Exception as exc:
@@ -128,8 +141,7 @@ async def chat_stream(request: StreamChatRequest, connection: Request) -> Stream
         try:
             if await connection.is_disconnected():
                 return
-            stream = (stream_answer(request.question, request.top_k, request.mode, filename=request.filename)
-                      if request.mode == "graph" and request.filename else stream_answer(request.question, request.top_k, request.mode))
+            stream = stream_answer(request.question, request.top_k, request.mode, filename=request.filename)
             async with aclosing(stream):
                 async for event in stream:
                     if await connection.is_disconnected():
