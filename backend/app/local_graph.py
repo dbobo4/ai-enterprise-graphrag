@@ -2,11 +2,13 @@
 
 from dataclasses import dataclass
 from sys import float_info
+from time import perf_counter
 
+import networkx as nx
 from neo4j import Query, Session
 
 from app.config import get_settings
-from app.contracts import Answer, Calls, GraphEdge, GraphNode, Retrieval, Source, Subgraph, evaluation_evidence
+from app.contracts import Answer, Calls, GraphEdge, GraphNode, PPRRetrieval, Retrieval, Source, Subgraph, evaluation_evidence
 from app.graph_store import DOCUMENT_DATASETS, EXTRACTED_SEED, EXTRACTED_UPLOADS, INDEXES
 from app.graph_store import VECTOR_FIELDS, Evidence, Link, graph_driver, graph_session, seed_fingerprint
 from app.observability import evaluation_span, langchain_config
@@ -17,6 +19,7 @@ MAX_NODES = 64
 MAX_EDGES = 96
 MAX_PROOF_CHUNKS = 128
 SEMANTIC_WEIGHT = 0.5
+PPR_DAMPING = 0.85
 
 ANCHORS_QUERY = """
 UNWIND $indexes AS index_name
@@ -71,6 +74,22 @@ RETURN s.fingerprint AS fingerprint, s.embedding_model AS embedding_model,
        EXISTS { MATCH (n:Entity {dataset: $uploads}) WHERE n.upload_embedding IS NOT NULL } AS uploads
 """
 
+PPR_PROJECTION_QUERY = """
+MATCH (a:Entity) WHERE a.dataset IN $datasets
+OPTIONAL MATCH (a)-[r:RELATES_TO]->(b:Entity)
+WHERE r.dataset = a.dataset AND b.dataset = a.dataset
+  AND (a.dataset = $seed OR b.upload_document_id = a.upload_document_id)
+RETURN a.id AS id, collect(b.id) AS targets ORDER BY id
+"""
+
+PPR_PROOF_QUERY = """
+MATCH (n:Entity)
+WHERE n.id IN $ids AND n.dataset IN $datasets
+RETURN n.id AS id, n.type AS label, n.name AS name, n.dataset AS dataset,
+       n{.evidence_sources, .quotes, .chunk_ids} AS proof
+ORDER BY id
+"""
+
 
 @dataclass
 class Candidate:
@@ -92,6 +111,7 @@ class LocalContext:
     subgraph: Subgraph
     retrieval: Retrieval
     calls: Calls
+    ppr: PPRRetrieval | None = None
 
 
 def ready_datasets(session: Session, embedding_model: str, seed_only: bool = False) -> list[str]:
@@ -124,6 +144,48 @@ def evidence_rows(row: dict) -> list[Evidence]:
     if len(sources) != len(quotes) or len(sources) != len(ids):
         return []
     return [Evidence(source, quote, identity) for source, quote, identity in zip(sources, quotes, ids)]
+
+
+def personalized_scores(graph: nx.Graph, anchors: dict[str, float]) -> dict[str, float]:
+    positive = {identity: score for identity, score in anchors.items() if score > 0 and identity in graph}
+    if not positive:
+        return {}
+    total = sum(positive.values())
+    preference = {identity: score / total for identity, score in positive.items()}
+    return nx.pagerank(graph, alpha=PPR_DAMPING, personalization=preference, dangling=preference,
+                       nstart=preference, max_iter=500, tol=1e-10)
+
+
+def ppr_candidates(session: Session, anchors: dict[str, Candidate], datasets: list[str],
+                   retrieval: Retrieval, calls: Calls, seed_only: bool) -> tuple[dict[str, Candidate], PPRRetrieval]:
+    graph = nx.Graph()
+    started = perf_counter()
+    with evaluation_span("ppr-projection", seed_only):
+        rows = session.run(Query(PPR_PROJECTION_QUERY, timeout=10), datasets=datasets, seed=EXTRACTED_SEED)
+        calls["graph_queries"] += 1
+        for row in rows:
+            identity = row["id"]
+            graph.add_node(identity)
+            for target in row["targets"]:
+                # Each stored directed business fact contributes one unit to its undirected pair.
+                weight = graph.get_edge_data(identity, target, {}).get("weight", 0)
+                graph.add_edge(identity, target, weight=weight + 1)
+    stats: PPRRetrieval = {"damping": PPR_DAMPING, "ranked_entities": 0,
+                           "projection_seconds": perf_counter() - started, "pagerank_seconds": 0.0}
+    started = perf_counter()
+    with evaluation_span("personalized-pagerank", seed_only):
+        scores = personalized_scores(graph, {identity: node.score for identity, node in anchors.items()})
+        ranked = sorted((identity for identity, score in scores.items() if score > 0),
+                        key=lambda identity: (-scores[identity], identity))
+    stats.update(ranked_entities=len(ranked), pagerank_seconds=perf_counter() - started)
+    retrieval["node_limited"] = len(ranked) > MAX_NODES
+    if not ranked:
+        return {}, stats
+    with evaluation_span("ppr-evidence-retrieval", seed_only):
+        rows = session.run(Query(PPR_PROOF_QUERY, timeout=10), datasets=datasets, ids=ranked[:MAX_NODES])
+        calls["graph_queries"] += 1
+        candidates = {row["id"]: Candidate.from_row(row, scores[row["id"]]) for row in rows}
+    return {identity: candidates[identity] for identity in ranked[:MAX_NODES] if identity in candidates}, stats
 
 
 def expand(session: Session, nodes: dict[str, Candidate], vector: list[float], datasets: list[str],
@@ -232,7 +294,8 @@ def evidence_passage(text: str, quote: str) -> str:
 
 
 def build_context(nodes: dict[str, Candidate], edges: dict[Link, list[Evidence]], chunks: dict,
-                  budget: int, retrieval: Retrieval, compact: bool, seed_only: bool = False) -> tuple[str, list[Source], Subgraph]:
+                  budget: int, retrieval: Retrieval, compact: bool, seed_only: bool = False,
+                  passages: list[tuple[Source, str]] | None = None) -> tuple[str, list[Source], Subgraph]:
     context = ""
     evidence = evaluation_evidence.get() if seed_only else None
     blocks, found_sources = [], []
@@ -294,6 +357,8 @@ def build_context(nodes: dict[str, Candidate], edges: dict[Link, list[Evidence]]
         if owner not in excerpts:
             excerpts[owner] = {"source": item.source, "chunk": row["chunk"], "reference": reference,
                                "snippet": passage[:210]}
+        if passages is not None:
+            passages.append((excerpts[owner], passage))
 
     sources = list(excerpts.values())
     if evidence is not None:
@@ -304,7 +369,8 @@ def build_context(nodes: dict[str, Candidate], edges: dict[Link, list[Evidence]]
 
 def retrieve_local(question: str, seed_only: bool = False, top_k: int | None = None,
                    token_budget: int | None = None, query_vector: list[float] | None = None,
-                   alpha: float = SEMANTIC_WEIGHT, compact: bool = True) -> LocalContext:
+                   alpha: float = SEMANTIC_WEIGHT, compact: bool = True, ppr: bool = False,
+                   passages: list[tuple[Source, str]] | None = None) -> LocalContext:
     settings = get_settings()
     k = settings.local_graph_top_k if top_k is None else top_k
     budget = settings.local_graph_token_budget if token_budget is None else token_budget
@@ -316,6 +382,7 @@ def retrieve_local(question: str, seed_only: bool = False, top_k: int | None = N
         "frontier_sizes": [], "neighbor_limited": False, "node_limited": False, "edge_limited": False,
     }
     calls: Calls = {"llm": 0, "vector_searches": 0, "graph_queries": 0}
+    ppr_stats = None
     with graph_driver() as driver, graph_session(driver, read=True) as session:
         datasets = ready_datasets(session, settings.openai_embedding_model, seed_only=seed_only)
         if not datasets:
@@ -331,11 +398,16 @@ def retrieve_local(question: str, seed_only: bool = False, top_k: int | None = N
         for row in rows[:k]:
             nodes[row["id"]] = Candidate.from_row(row, row["score"])
         retrieval.update(anchors=len(nodes), top_k_limited=len(rows) > k)
-        with evaluation_span("graph-expansion", seed_only):
-            expand(session, nodes, vector, datasets, settings.local_graph_hops, alpha, retrieval)
         calls["vector_searches"] = len(indexes)
-        # One anchor query and one expansion query per explored hop.
-        calls["graph_queries"] = len(retrieval["frontier_sizes"])
+        calls["graph_queries"] = 1
+        if ppr:
+            if nodes:
+                nodes, ppr_stats = ppr_candidates(session, nodes, datasets, retrieval, calls, seed_only)
+        else:
+            with evaluation_span("graph-expansion", seed_only):
+                expand(session, nodes, vector, datasets, settings.local_graph_hops, alpha, retrieval)
+            # One anchor query and one expansion query per explored hop.
+            calls["graph_queries"] = len(retrieval["frontier_sizes"])
         edges = {}
         if nodes:
             edges = induced_edges(session, nodes, datasets, retrieval)
@@ -350,9 +422,15 @@ def retrieve_local(question: str, seed_only: bool = False, top_k: int | None = N
             # A legacy chunk can be contained by more than one document.
             chunks = {(row["id"], row["source"]): row for row in rows}
     with evaluation_span("local-context", seed_only):
-        context, sources, subgraph = build_context(nodes, edges, chunks, budget, retrieval, compact, seed_only)
+        if passages is None:
+            context, sources, subgraph = build_context(nodes, edges, chunks, budget, retrieval, compact, seed_only)
+        else:
+            context, sources, subgraph = build_context(nodes, edges, chunks, budget, retrieval, compact, seed_only, passages)
+    evidence = evaluation_evidence.get() if seed_only else None
+    if ppr and evidence is not None:
+        evidence["ranked_sources"] = None
     retrieval.update(used_nodes=len(subgraph["nodes"]), used_edges=len(subgraph["edges"]))
-    return LocalContext(context, sources, subgraph, retrieval, calls)
+    return LocalContext(context, sources, subgraph, retrieval, calls, ppr_stats)
 
 
 def answer_local_context(question: str, k: int, result: LocalContext, seed_only: bool = False) -> Answer:
@@ -381,3 +459,11 @@ def local_answer(question: str, k: int, top_k: int | None = None, token_budget: 
     limit = get_settings().local_graph_top_k if top_k is None else top_k
     result = retrieve_local(question, seed_only=True, top_k=limit, token_budget=token_budget, query_vector=query_vector)
     return answer_local_context(question, limit, result, seed_only=True)
+
+
+def ppr_answer(question: str, k: int, seed_only: bool = True) -> Answer:
+    context = retrieve_local(question, seed_only=seed_only, ppr=True)
+    answer = answer_local_context(question, get_settings().local_graph_top_k, context, seed_only=seed_only)
+    if context.ppr is not None:
+        answer["ppr_retrieval"] = context.ppr
+    return answer

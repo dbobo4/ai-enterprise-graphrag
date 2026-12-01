@@ -1,6 +1,6 @@
 export type Source = { source: string; chunk: number; reference: string; snippet: string };
-export type RoutedMode = "standard" | "local-graph" | "global-graph";
-export type SearchMode = RoutedMode | "multi-step" | "auto";
+export type RoutedMode = "standard" | "local-graph" | "global-graph" | "drift";
+export type SearchMode = RoutedMode | "multi-step" | "auto" | "ppr";
 export type GraphNode = { id: string; label: string; name: string };
 export type Subgraph = { nodes: GraphNode[]; edges: { start: string; kind: string; end: string }[] };
 export type Retrieval = {
@@ -10,10 +10,19 @@ export type Retrieval = {
 };
 export type GraphEvidence = { subgraph?: Subgraph; retrieval?: Retrieval };
 export type TokenUsage = { input_tokens: number; output_tokens: number; total_tokens: number };
+export type DriftRetrieval = {
+  reports_selected: number; selection_calls: number; primer_calls: number; refinement_calls: number; final_calls: number;
+  steps: { question: string; quote: string; reference: string; vector_fallback: boolean }[];
+  stop_reason: string; context_tokens: number;
+};
+export type PPRRetrieval = { damping: number; ranked_entities: number; projection_seconds: number; pagerank_seconds: number };
 export type SearchDetails = {
   routed_mode?: RoutedMode;
   fallback?: "standard";
   routing?: { seconds: number; calls: number; usage?: TokenUsage };
+  drift_retrieval?: DriftRetrieval;
+  ppr_retrieval?: PPRRetrieval;
+  hybrid_modes?: string[];
   global_retrieval?: {
     selection?: "static" | "dynamic" | "hierarchical";
     selection_calls?: number; reports_considered?: number; map_calls?: number; reduce_calls?: number;
@@ -100,7 +109,7 @@ function decodeEvent(data: string): ChatEvent {
     }
     if ("retrieval" in event) checkRetrieval(event.retrieval);
     if ("routed_mode" in event && event.routed_mode !== "standard" && event.routed_mode !== "local-graph" &&
-        event.routed_mode !== "global-graph") throw new Error("Invalid chat route.");
+        event.routed_mode !== "global-graph" && event.routed_mode !== "drift") throw new Error("Invalid chat route.");
     if ("routing" in event) {
       const routing = record(event.routing);
       if (!routing || !counts(routing, ["calls"]) || typeof routing.seconds !== "number" ||
@@ -112,6 +121,26 @@ function decodeEvent(data: string): ChatEvent {
     if ("global_retrieval" in event && !counts(event.global_retrieval,
       ["reports_available", "reports_selected", "positive_answers", "used_answers", "context_tokens"])) {
       throw new Error("Invalid chat global retrieval.");
+    }
+    if ("drift_retrieval" in event) {
+      const drift = record(event.drift_retrieval);
+      if (!drift || !counts(drift, ["reports_selected", "selection_calls", "primer_calls", "refinement_calls", "final_calls", "context_tokens"])
+          || typeof drift.stop_reason !== "string" || !Array.isArray(drift.steps)) throw new Error("Invalid DRIFT retrieval.");
+      for (const item of drift.steps) {
+        const step = record(item);
+        if (!step || typeof step.question !== "string" || typeof step.quote !== "string" ||
+            typeof step.reference !== "string" || typeof step.vector_fallback !== "boolean") {
+          throw new Error("Invalid DRIFT follow-up.");
+        }
+      }
+    }
+    if ("ppr_retrieval" in event) {
+      const ppr = record(event.ppr_retrieval);
+      if (!ppr || !counts(ppr, ["ranked_entities"]) || typeof ppr.damping !== "number" || !(ppr.damping > 0 && ppr.damping < 1)
+          || typeof ppr.projection_seconds !== "number" || !Number.isFinite(ppr.projection_seconds) || ppr.projection_seconds < 0
+          || typeof ppr.pagerank_seconds !== "number" || !Number.isFinite(ppr.pagerank_seconds) || ppr.pagerank_seconds < 0) {
+        throw new Error("Invalid PPR retrieval.");
+      }
     }
     return event as ChatEvent;
   }

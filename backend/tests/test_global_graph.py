@@ -188,7 +188,7 @@ class RoutingTests(unittest.TestCase):
             self.assertEqual(payload["messages"][1], {"content": QUESTION, "role": "user"})
             schema = payload["response_format"]["json_schema"]
             self.assertTrue(schema["strict"])
-            self.assertEqual(schema["schema"]["properties"]["route"]["enum"], ["standard", "local", "global"])
+            self.assertEqual(schema["schema"]["properties"]["route"]["enum"], ["standard", "local", "global", "drift"])
             return httpx.Response(200, json={
                 "id": "offline", "object": "chat.completion", "created": 1, "model": "gpt-6-luna",
                 "choices": [{"index": 0, "finish_reason": "stop", "message": {
@@ -206,19 +206,20 @@ class RoutingTests(unittest.TestCase):
         self.assertGreater(metrics["seconds"], 0)
         self.assertEqual(metrics["usage"], {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15})
 
-    def test_auto_dispatches_same_seed_engines_for_all_three_modes(self):
-        for mode in ("standard", "local-graph", "global-graph"):
+    def test_auto_dispatches_same_seed_engines_for_all_four_modes(self):
+        for mode in ("standard", "local-graph", "global-graph", "drift"):
             original = {"answer": "Answer", "sources": [FINANCE], "status": "complete", "top_k": 4,
                         "calls": {"llm": 3, "graph_queries": 1, "vector_searches": 1}}
             with (self.subTest(mode=mode), patch.object(chat, "route", return_value=(mode, {"seconds": 0.2, "calls": 1})),
                   patch.object(chat, "standard_answer", return_value=original) as standard,
                   patch.object(chat, "with_local_fallback", return_value=original) as local,
-                  patch.object(global_graph, "global_answer", return_value=original) as global_):
+                  patch.object(global_graph, "global_answer", return_value=original) as global_,
+                  patch.object(chat.drift, "drift_answer", return_value=original) as drift):
                 result = chat.auto_answer(QUESTION, 4)
-                selected = {"standard": standard, "local-graph": local, "global-graph": global_}[mode]
-                args = {} if mode == "local-graph" else {"seed_only": True}
+                selected = {"standard": standard, "local-graph": local, "global-graph": global_, "drift": drift}[mode]
+                args = {"seed_only": True} if mode in ("standard", "global-graph") else {}
                 selected.assert_called_once_with(QUESTION, 4, **args)
-                self.assertEqual(sum(mock.call_count for mock in (standard, local, global_)), 1)
+                self.assertEqual(sum(mock.call_count for mock in (standard, local, global_, drift)), 1)
             self.assertEqual(result["calls"]["llm"], 4)
             self.assertEqual(original["calls"]["llm"], 3)
             self.assertEqual(result["routed_mode"], mode)

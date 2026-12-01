@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { readChatStream, requestChat, type GraphEvidence, type SearchDetails, type SearchMode, type Source } from "./chat-stream";
 import { evaluationNames, globalSummary, routeDetails, searchModes } from "./evaluation-report";
-import { SourceList, UsedGraph } from "./graph-evidence";
+import { ModernSearchDetails, SourceList, UsedGraph } from "./graph-evidence";
 
 type ChatResult = { answer: string | null; sources: Source[] } & GraphEvidence & SearchDetails;
 type CorpusStatus = { documents: number; ready: boolean; seed_ready: boolean };
@@ -33,10 +33,12 @@ export default function Home() {
   const [communityMessage, setCommunityMessage] = useState("");
   const controller = useRef<AbortController | null>(null);
   const vectorMode = mode === "standard" || mode === "multi-step";
+  const graphMode = mode === "local-graph" || mode === "ppr";
+  const reportMode = mode === "global-graph" || mode === "drift";
   const knowledgeBaseUnavailable = vectorMode ? corpus === null
-    : mode === "local-graph" ? localReady === null : mode === "global-graph" && seedIndex === null;
-  const ready = vectorMode ? corpus?.ready : mode === "local-graph" ? localReady
-    : mode === "global-graph" ? seedIndex?.ready || seedIndex?.uploads_ready : true;
+    : graphMode ? localReady === null : reportMode && seedIndex === null;
+  const ready = vectorMode ? corpus?.ready : graphMode ? localReady
+    : reportMode ? seedIndex?.ready || seedIndex?.uploads_ready : true;
   const communityIndex = showUploadIndex ? communityUpload?.index : seedIndex;
   const communityDocument = showUploadIndex ? communityUpload?.document_id : undefined;
   const route = result ? routeDetails(result) : "";
@@ -45,7 +47,11 @@ export default function Home() {
     : "");
   let chatStatus = message;
   if (activity === "ask") {
-    if (!result) chatStatus = mode === "auto" ? "Choosing a search mode…" : "Retrieving evidence…";
+    if (!result) {
+      if (mode === "auto") chatStatus = "Choosing a search mode…";
+      else if (mode === "drift") chatStatus = "Exploring community reports and follow-ups…";
+      else chatStatus = "Retrieving evidence…";
+    }
     else chatStatus = result.answer === null ? "Writing answer…" : "";
   }
 
@@ -177,8 +183,8 @@ export default function Home() {
           <select id="search-mode" value={mode} disabled={busy} onChange={event => {
             const selected = event.target.value as SearchMode;
             setMode(selected);
-            if (selected === "local-graph") void refreshStatus("local-graph");
-            if (selected === "global-graph") void refreshCommunities();
+            if (selected === "local-graph" || selected === "ppr") void refreshStatus("local-graph");
+            if (selected === "global-graph" || selected === "drift") void refreshCommunities();
           }}>
             {searchModes.map(mode => <option key={mode} value={mode}>{evaluationNames[mode]}</option>)}
           </select>
@@ -197,6 +203,7 @@ export default function Home() {
             {route && <p className="muted">{route}</p>}
             <p>{result.answer}</p>
             {result.global_retrieval && <p className="muted">{globalSummary(result.global_retrieval)}</p>}
+            <ModernSearchDetails result={result} />
             <UsedGraph subgraph={result.subgraph} retrieval={result.retrieval} expanded />
             <h2 className="section-title">Sources</h2>
             <SourceList sources={result.sources} />
@@ -206,8 +213,8 @@ export default function Home() {
           <h2>Documents</h2>
           {corpus && <p className="muted">{corpus.documents} built-in documents available.</p>}
           {vectorMode && corpus?.ready && <p className="muted">Ready to search.</p>}
-          {mode === "local-graph" && <>
-            <p className="muted">{localReady ? "Local Graph RAG is ready." : "Local Graph RAG needs extracted documents."}</p>
+          {graphMode && <>
+            <p className="muted">{localReady ? "The knowledge graph is ready." : "This mode needs extracted documents."}</p>
             {!localReady && <button onClick={() => refreshStatus("local-graph")} disabled={busy}>Refresh graph status</button>}
           </>}
           {corpus && !corpus.seed_ready && <button onClick={indexCorpus} disabled={busy}>Prepare documents</button>}

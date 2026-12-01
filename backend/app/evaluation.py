@@ -26,9 +26,10 @@ from app.config import get_settings
 from app.contracts import Answer, Calls, EvaluationMode, EvidenceStatus, RoutedMode, SearchDetails, SeedManifest, Source, TokenUsage
 from app.contracts import SearchEvidence, evaluation_evidence, total_usage
 from app.contracts import GLOBAL_CONTROLS
+from app.drift import FOLLOW_UP_LIMIT, FOLLOW_UP_ROUNDS, PRIMER_BUDGET, drift_answer
 from app.global_graph import global_answer
 from app.graph_store import CommunityIndexUnavailable, current_extraction_snapshot, read_community_reports
-from app.local_graph import local_answer, local_status
+from app.local_graph import PPR_DAMPING, local_answer, local_status, ppr_answer
 from app.rag import RERANK_CANDIDATES, RERANK_MODEL, RERANK_REVISION, answer, chat_model, corpus_status, seed_manifest
 
 logger = logging.getLogger(__name__)
@@ -177,11 +178,17 @@ ROUTING_RUBRIC: dict[tuple[str, str], list[RoutedMode]] = {
     ("Q17", "7ca6d725fabc"): ["global-graph", "local-graph"],
     ("Q18", "a109a282eb55"): ["global-graph"],
 }
+DRIFT_QUESTIONS = {
+    ("Q09", "6b2b5f655023"), ("Q12", "203d25ac856e"), ("Q15", "7c39f623c756"),
+    ("Q16", "09f7cacb302d"), ("Q17", "41247b8aa4ba"), ("Q18", "66aed80ae164"),
+}
 
 
-def acceptable_modes(question: Question) -> list[RoutedMode]:
+def acceptable_modes(question: Question, allow_drift: bool = True) -> list[RoutedMode]:
     wording = sha256(question["question"].encode()).hexdigest()[:12]
-    return ROUTING_RUBRIC.get((question["id"], wording), [])
+    key = question["id"], wording
+    allowed = ROUTING_RUBRIC.get(key, [])
+    return [*allowed, "drift"] if allow_drift and key in DRIFT_QUESTIONS else allowed
 
 
 class EvaluationUnavailable(RuntimeError):
@@ -210,7 +217,7 @@ def golden_set(questions: list[Question]) -> GoldenSet:
 
 def pipeline_fingerprint() -> str:
     directory = Path(__file__).parent
-    modules = ("chat.py", "communities.py", "contracts.py", "evaluation.py", "global_graph.py", "graph_store.py",
+    modules = ("chat.py", "communities.py", "contracts.py", "drift.py", "evaluation.py", "global_graph.py", "graph_store.py",
                "local_graph.py", "rag.py")
     sources = {}
     for module in modules:
@@ -411,7 +418,8 @@ def evaluate_question(question: Question, answer_question: Callable[[str, int], 
     try:
         try:
             response = answer_question(question["question"], 4)
-            for field in ("subgraph", "retrieval", "routed_mode", "routing", "global_retrieval", "fallback"):
+            for field in ("subgraph", "retrieval", "routed_mode", "routing", "global_retrieval", "fallback",
+                          "drift_retrieval", "ppr_retrieval", "hybrid_modes"):
                 if field in response:
                     result[field] = response[field]
             result["calls"] = response.get("calls")
@@ -646,19 +654,33 @@ def prepare_evaluation(questions: list[Question], system: EvaluationMode, enhanc
                                "reasoning_effort": "none", "max_output_tokens": 1800, "correctness_steps": CORRECTNESS_STEPS},
             "reranker": {"model": RERANK_MODEL, "revision": RERANK_REVISION, "candidates": RERANK_CANDIDATES},
             "pipeline_sha256": pipeline_fingerprint(),
+            "drift": {"rounds": FOLLOW_UP_ROUNDS, "follow_ups": FOLLOW_UP_LIMIT, "primer_budget": PRIMER_BUDGET},
+            "ppr": {"damping": PPR_DAMPING},
             "rank_cutoff": RANK_CUTOFF, "pricing": PRICING,
         }
     try:
-        if system in ("local-graph", "pure-local"):
+        if system in ("local-graph", "pure-local", "ppr"):
             ready = local_status()["ready"]
-            respond = with_local_fallback if system == "local-graph" else local_answer
-        elif system == "global-graph" or system in GLOBAL_CONTROLS:
+            respond = {"local-graph": with_local_fallback, "pure-local": local_answer, "ppr": ppr_answer}[system]
+        elif system in ("global-graph", "drift") or system in GLOBAL_CONTROLS:
             reports = read_community_reports(None, seed_only=True)
             if enhanced:
                 metadata["community_snapshot"] = fingerprint(reports)
             ready = True
             selection = GLOBAL_CONTROLS.get(system)
             respond = partial(global_answer, selection=selection) if selection else global_answer
+            if system == "drift":
+                ready = local_status()["ready"]
+                respond = drift_answer
+        elif system == "hybrid":
+            from app.hybrid import HYBRID_MODES, hybrid_answer
+
+            ready = local_status()["ready"] and corpus_status()["seed_ready"]
+            respond = hybrid_answer
+            metadata["hybrid"] = {"modes": list(HYBRID_MODES),
+                                  "sha256": sha256(Path(__file__).with_name("hybrid.py").read_bytes()).hexdigest()}
+            if "drift" in HYBRID_MODES or "global-graph" in HYBRID_MODES:
+                metadata["community_snapshot"] = fingerprint(read_community_reports(None, seed_only=True))
         elif system in ("auto", "auto-cost"):
             ready = True
             respond = auto_answer if system == "auto" else partial(auto_answer, cost_aware=True)
@@ -674,7 +696,8 @@ def prepare_evaluation(questions: list[Question], system: EvaluationMode, enhanc
                 respond = partial(answer, seed_only=True, candidate_k=RERANK_CANDIDATES)
             else:
                 respond = partial(answer, seed_only=True)
-        if ready and (system in ("local-graph", "pure-local", "global-graph", "auto", "auto-cost") or system in GLOBAL_CONTROLS):
+        if ready and (system in ("local-graph", "pure-local", "global-graph", "drift", "ppr", "hybrid",
+                                 "auto", "auto-cost") or system in GLOBAL_CONTROLS):
             metadata["graph_snapshot"] = current_extraction_snapshot()
     except CommunityIndexUnavailable as exc:
         raise EvaluationConflict(str(exc)) from exc
@@ -718,7 +741,7 @@ def evaluate_corpus(questions: list[Question], system: EvaluationMode, judge: bo
         from app.observability import run_experiment
 
         workers = 4
-        if system in ("global-graph", "auto", "auto-cost") or system in GLOBAL_CONTROLS:
+        if system in ("global-graph", "drift", "hybrid", "auto", "auto-cost") or system in GLOBAL_CONTROLS:
             workers = 2
         elif system == "multi-step":
             workers = 1  # Keep the existing AnyIO worker integration for this async search.

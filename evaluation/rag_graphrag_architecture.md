@@ -2,7 +2,7 @@
 
 ## System overview
 
-Retrieval-augmented generation (RAG) finds source evidence before a large language model (LLM) writes the answer. **Standard RAG** finds relevant text. **Multi-step RAG** uses verified intermediate answers to drive further searches. **Local Graph RAG** follows entity relationships back to text, and **Global Graph RAG** combines answers from community reports to cover the wider corpus. **Auto** chooses Standard, Local or Global from the question. Each route returns an answer with source references.
+Retrieval-augmented generation (RAG) finds source evidence before a large language model (LLM) writes the answer. **Standard RAG** finds relevant text, and **Multi-step RAG** uses verified intermediate answers to drive further text searches. **Local Graph RAG** follows entity relationships back to text, while **Global Graph RAG** combines answers drawn from community reports. **DRIFT** uses reports to steer follow-up searches for original passages. **PPR** spreads relevance across the same business graph. **Auto** chooses Standard, Local, Global or DRIFT.
 
 ```mermaid
 flowchart TB
@@ -29,13 +29,20 @@ flowchart TB
         Question --> Multi["Multi-step RAG · Qdrant"]
         Question --> Local["Local Graph RAG · Neo4j"]
         Question --> Global["Global Graph RAG · Community reports"]
+        Question --> Drift["DRIFT · Reports and Local follow-ups"]
+        Question --> PPR["PPR · Relevance propagation"]
+        Question --> Hybrid["Hybrid · Merge two evidence lists"]
         Question --> Auto["Auto · Choose a search"]
         Auto -.-> Standard
         Auto -.-> Local
         Auto -.-> Global
+        Auto -.-> Drift
         Standard --> Context["Evidence context"]
         Multi --> Context
         Local --> Context
+        Drift --> Context
+        PPR --> Context
+        Hybrid --> Context
         Local -. Insufficient graph evidence .-> Standard
         Global --> Map["Map + rank + pack"]
         Map --> Reduce["Reduce from the selected partial answers"]
@@ -737,9 +744,44 @@ The zero-score control uses the same Map output for both variants. The baseline 
 
 *In the code* · `read_community_reports()` reads the requested view. `select_reports()` provides the optional model-driven selection, and `map_reports()`, `select_answers()` and `reduce_answers()` handle the shared MapReduce path. [Global Graph RAG](../backend/app/global_graph.py) · [Neo4j storage](../backend/app/graph_store.py)
 
+## DRIFT retrieves details after a community-level orientation
+
+Imagine asking why a storage receipt alone cannot establish that an archive migration is complete. A report might mention DataLoom, archive acceptance and exception handling. The primer drafts a provisional outline and asks which claims the receipt establishes and what checks Operations still performs. Each follow-up reuses the Local graph retriever to get verified original passages. A short structured refinement returns an exact quote with a known source and can propose a new question, such as what happens when an unreadable package fails verification. Only a reply whose quote matches its cited passage can add follow-ups.
+
+```mermaid
+flowchart LR
+    Q["Question"] --> S["Select current community reports"]
+    S --> P["Primer and gaps to investigate"]
+    P --> L["Local evidence retrieval"]
+    L --> F["Verify a quote and refine"]
+    F -. "New question within limits" .-> L
+    L --> O["Original passages within one budget"]
+    O --> A["Answer with validated references"]
+```
+
+DRIFT stops after two rounds or four Local searches, or earlier when new questions or usable new passages run out. A step without verified Local passages may try one bounded Standard chunk search. The final generator receives deduplicated original passages, with findings from different follow-ups interleaved before packing. The outline and refinements guide exploration. A final citation must be present in the admitted context.
+
+Multi-step starts with a linear text-retrieval plan. Local follows a bounded graph neighborhood from the original question. Global maps community summaries and synthesizes useful partial answers. DRIFT instead uses a community-level starting point to decide which details to investigate next. This implementation uses the existing LLM report selector instead of Microsoft's HyDE and report embeddings, and has no separate DRIFT index. [DRIFT documentation](https://microsoft.github.io/graphrag/query/drift_search/) · [Implementation](../backend/app/drift.py)
+
+## Personalized PageRank ranks entities from the same anchors
+
+PPR takes the same question embedding and nearest entity anchors as Local. Neo4j's cosine index returns similarities on a zero-to-one scale. PPR normalizes the positive anchor scores into a distribution $v$. Each directed business fact contributes one unit to its undirected pair in the query-time projection. A node divides its outgoing probability among neighbors in proportion to their edge weights. When a node has no neighbors, its row uses $v$. [Neo4j vector indexes](https://neo4j.com/docs/cypher-manual/5/indexes/search-indexes/vector-indexes/)
+
+Treat $r$ and $v$ as column vectors. The rows of $P$ describe transitions from each source node to its destinations. Each iteration is $r_{t+1}=0.85P^T r_t+0.15v$. The restart keeps some mass on the anchors even when many neighbors reference them.
+
+For a chain $A-B-C$ with unit weights and $v=(1,0,0)^T$, the transition rows are $(0,1,0)$, $(1/2,0,1/2)$ and $(0,1,0)$. Starting with $r_0=v$, the first step yields $(0.15,0.85,0)^T$. The fixed point is approximately $(0.3453,0.4595,0.1953)^T$, so the middle node ranks first. A disconnected component without an anchor stays at zero. Seed and upload owners contribute no cross-scope edges. The query restarts only on its selected anchors.
+
+The ranker uses NetworkX, looks up evidence for the highest positive entity scores, and hands the original excerpts and graph facts to the same budgeted Local context builder. The returned subgraph keeps the direction and predicates of the original facts. The comparison uses pure PPR with no answer-level Standard fallback. The query-time projection and numerical ranking are timed separately. [NetworkX PageRank](https://networkx.org/documentation/stable/reference/algorithms/generated/networkx.algorithms.link_analysis.pagerank_alg.pagerank.html) · [Local retrieval and PPR](../backend/app/local_graph.py)
+
+## Hybrid combines the strongest measured retrieval modes
+
+The fixed pair is Local and Simple Dynamic Global. Local retrieves verified excerpts around the query anchors. Global selects and maps community reports, then resolves the admitted Map sources back to their verified original passages and quotes. For example, a Local excerpt might name the team that owns the archive intake process, while a Global report points back to the source describing the intake acceptance checks.
+
+The hybrid interleaves the two evidence lists, keeps each exact passage once per document, and packs them into one Local-sized token budget. One generator answers from the original passages and validates the returned references. The Local branch can use Standard retrieval when it has no verified passages. The standalone Local's later fallback after generation does not occur inside the hybrid. Global's Reduce is replaced by the one shared answer, so its original evidence is verified before generation. [Hybrid implementation](../backend/app/hybrid.py)
+
 ## Automatic routing
 
-Auto sends the question and short descriptions of three search modes to a model constrained to return one route. A lookup for a number stated in a policy goes to Standard, a question about the department of a project's leader goes to Local, and a question about trends across projects goes to Global. These examples explain the selection criteria. The router uses the question as its only case-specific input.
+Auto sends the question and descriptions of four search modes to a model constrained to return one route. A number stated in a policy suits Standard, a named relationship or short chain suits Local, and a trend across projects suits Global. DRIFT can help when an overview and dependent detail checks are both needed. The router uses the question as its only case-specific input. Cost-aware Auto uses the same four routes and prefers a cheaper search when its evidence should suffice.
 
 ```mermaid
 flowchart LR
@@ -747,9 +789,11 @@ flowchart LR
     R -->|standard| S["Existing text search"]
     R -->|local| L["Existing entity search and traversal"]
     R -->|global| G["Existing community MapReduce"]
+    R -->|drift| D["Community-guided follow-ups"]
     S --> A["Answer and selected route"]
     L --> A
     G --> A
+    D --> A
 ```
 
 The backend exposes the selected mode, and reports routing time, model calls and available token usage in Evaluation. A failed routing call or unavailable selected index yields an explicit failure. Auto uses the same retrieval functions as a direct request. Multi-step remains independently selectable.
@@ -826,7 +870,7 @@ The streamed `sources` event arrives before the answer, with source references a
 
 ### Evaluation runs the same retrieval on fixed questions
 
-The Evaluation UI loads the versioned **18-question Golden Set**, with six questions each for fact lookup, multi-hop retrieval and corpus-level synthesis. It invokes `POST /api/evaluate/stream` for each selected mode. One event marks each finished question, with an error flag for failed work, and the final event carries the results. Run all compares the three main modes, and the question tiles open details from existing results. Stop prevents new questions from starting after the backend receives the disconnect. In-flight model calls can finish. The CLI uses the same search and metric functions and checkpoints each answer with its actual context. The backend records a canonical content hash of the questions, the seed manifest and any graph or report snapshot involved. Search receives the question text. The reference answer, required sources, category and acceptable routes stay with Evaluation.
+The Evaluation UI loads the versioned **18-question Golden Set**, with six questions each for fact lookup, multi-hop retrieval and corpus-level synthesis. It invokes `POST /api/evaluate/stream` for each selected mode. One event marks each finished question, with an error flag for failed work, and the final event carries the results. Run all compares Standard, Local, Global and DRIFT, and the question tiles open details from existing results. Stop prevents new questions from starting after the backend receives the disconnect. In-flight model calls can finish. The CLI checkpoints each answer with its actual context and index identities. Search receives the question text. The reference answer, required sources, category and acceptable routes stay with Evaluation.
 
 **Source Recall** is the fraction of distinct expected documents that appear in the retrieved source list.
 
@@ -834,7 +878,7 @@ $$
 \text{Source Recall}=\frac{\lvert\text{expected documents}\cap\text{retrieved documents}\rvert}{\lvert\text{expected documents}\rvert}
 $$
 
-If A and B are expected and retrieval finds A and C, recall is $1/2=50\%$. For an actual document ranking, repeated chunks from one file count once at their first rank. MRR and NDCG use at most four distinct documents, with binary relevance from the Golden Set. If the order is `C, A, B`, the reciprocal rank is $1/2$ and NDCG is $(1/\log_2 3+1/\log_2 4)/(1+1/\log_2 3)\approx 0.693$. Global ranks generated Map contributions and therefore has no document-level MRR or NDCG. An unlisted source may independently support an answer.
+If A and B are expected and retrieval finds A and C, recall is $1/2=50\%$. For an actual document ranking, repeated chunks from one file count once at their first rank. MRR and NDCG use at most four distinct documents, with binary relevance from the Golden Set. If the order is `C, A, B`, the reciprocal rank is $1/2$ and NDCG is $(1/\log_2 3+1/\log_2 4)/(1+1/\log_2 3)\approx 0.693$. Global ranks Map contributions, DRIFT explores follow-ups, and PPR ranks entities. Those orders are excluded from document-level MRR and NDCG. An unlisted source may independently support an answer.
 
 ```mermaid
 flowchart LR
@@ -851,11 +895,26 @@ flowchart LR
     Judge --> Results
 ```
 
-DeepEval judges the four selected vector chunks, the admitted Local facts and excerpts, or the exact Map blocks passed to Reduce. A Local fallback supplies the final Standard context. Contextual Recall checks whether it covers the reference. Contextual Precision checks the usefulness of the order, while Contextual Relevancy checks how much material addresses the question. Faithfulness checks the answer against the context. Answer Relevancy checks whether it addresses the question, and Answer Correctness uses a fixed rubric for factual support and completeness. For Global, a separate Source Faithfulness score compares the answer to verified original quotes and passages admitted to the cited report inputs. A Reduce answer can be faithful to its Map inputs and still repeat an unsupported claim.
+DeepEval receives the actual final context for each answer. This is the selected vector chunks in Standard, the admitted facts and excerpts in Local and PPR, the exact Map blocks passed to Global Reduce, or the merged original passages in DRIFT and Hybrid. A Local fallback supplies the final Standard context. Contextual Recall checks whether the context covers the reference. Contextual Precision checks the usefulness of the order, while Contextual Relevancy checks how much material addresses the question. Faithfulness checks the answer against the context. Answer Relevancy checks whether it addresses the question, and Answer Correctness uses a fixed rubric for factual support and completeness. For Global, a separate Original Evidence Faithfulness score compares the answer to verified original quotes and passages admitted to the cited report inputs. A Reduce answer can be faithful to its Map inputs and still repeat an unsupported claim.
 
 The browser shows the backend scores and reasons. A missing metric stays unavailable. The comparison uses the Golden Set, settings and relevant index identities. Application and judge costs come from separate usage records. The reranking control changes the order of the same 12 Qdrant candidates and keeps the final four-chunk budget. Historical Part 4 uses the first 12 rows of the archived Part 5 question set. The current six synthesis questions focus on cross-document themes and patterns. [Evaluation questions](questions.json) · [Archived Part 5 question set](questions.part5-v1.json) · [Measurements](baseline_answers.md)
 
-With valid Cloud settings, Langfuse runs an experiment over the same seed Evaluation callback. Per-question context carries the LangChain callback and the explicit spans for retrieval, graph expansion, reranking and judging. Cloud tracing is scoped to the known synthetic corpus. A checkpoint replay sends measured results under a replay label. The original execution has operation spans only when its live experiment captured them. [Langfuse setup](../README.md#langfuse-cloud-setup)
+With valid Cloud settings, Langfuse runs an experiment over the same seed Evaluation callback. The per-question trace includes the model calls and the active search phases. DRIFT traces the primer and follow-ups, PPR traces the projection and numerical ranking, and Hybrid traces the two retrieval branches and the shared answer. Cloud tracing is scoped to the known synthetic corpus. A checkpoint replay sends measured results under a replay label. Live experiments record operation spans as the search runs.
+
+### Langfuse Cloud setup
+
+1. Create a project in [Langfuse Cloud](https://cloud.langfuse.com) and create an API key pair under project settings.
+2. Set `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` in the local `.env`. Set `LANGFUSE_BASE_URL` to `https://cloud.langfuse.com` or to the project's [regional endpoint](https://langfuse.com/security/data-regions).
+3. Run `docker compose up -d --no-deps --force-recreate backend` so the backend reads the new settings.
+4. Run a mode in Evaluation for live tracing, then open **Experiments** and inspect the corresponding `HelioWorks` run. A local replay and its Cloud status are described in [the benchmark commands](baseline_answers.md#part-5-reproduction). Local Evaluation works without Cloud keys.
+
+### HTTPS inspection
+
+If your network intercepts HTTPS, pass the trusted root certificate to the backend build as a BuildKit secret. Use your trusted PEM path for installation and runtime HTTPS verification.
+
+```powershell
+docker build --secret id=local_ca,src=trusted-root.pem -t ai-enterprise-graphrag-backend:latest backend
+```
 
 *In the code* · `chat_stream()`, `stream_answer()`, `run_evaluation()`, `evaluate_corpus()`, `extraction_measurements()` and `context_measurements()`. [Backend routes](../backend/app/main.py) · [Evaluation](../backend/app/evaluation.py) · [Benchmark](../backend/app/benchmark.py)
 
@@ -870,6 +929,8 @@ With valid Cloud settings, Langfuse runs an experiment over the same seed Evalua
 | [`communities.py`](../backend/app/communities.py) | Detect and summarize hierarchical groups | Undirected projection, Leiden, report rollup and cache |
 | [`local_graph.py`](../backend/app/local_graph.py) | Retrieve and pack a relevant graph neighborhood | `retrieve_local()`, `expand()`, `induced_edges()`, `ranked_facts()`, `build_context()` |
 | [`global_graph.py`](../backend/app/global_graph.py) | Answer questions across community reports | Report selection, Map, score filtering and Reduce |
+| [`drift.py`](../backend/app/drift.py) | Explore report-guided follow-ups and synthesize original evidence | `retrieve_drift()`, `original_context()`, `answer_from_passages()` |
+| [`hybrid.py`](../backend/app/hybrid.py) | Combine Local excerpts with verified Global report evidence | `hybrid_answer()` |
 | [`chat.py`](../backend/app/chat.py) | Choose the retrieval path, verify intermediate facts and stream answers | Structured routing, `multi_step_search()`, `multi_step_documents()`, `supported_value()`, `stream_answer()` |
 | [`config.py`](../backend/app/config.py) and [`contracts.py`](../backend/app/contracts.py) | Settings and shared data shapes | `Settings`, `Answer`, `ChatEvent`, `Source` and `Subgraph` |
 | [`main.py`](../backend/app/main.py) | HTTP validation and transport | `ingest_upload()`, `chat_stream()`, `evaluate()` |

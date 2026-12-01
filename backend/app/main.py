@@ -47,7 +47,7 @@ class StreamChatRequest(ChatRequest):
 
     @model_validator(mode="after")
     def check_filename_scope(self):
-        if self.mode in ("local-graph", "global-graph", "auto") and self.filename and self.filename.strip():
+        if self.mode not in ("standard", "multi-step") and self.filename and self.filename.strip():
             raise ValueError("Filename filtering is available in Vector RAG.")
         return self
 

@@ -8,7 +8,7 @@ import {
   routingSummary, scoreLabel, seconds, supplementaryModes, tokenPair, tokens, totalApiCost, work,
   type Evaluation, type EvaluationMode, type EvaluationSummary, type Evaluations, type GoldenSet, type Question, type Result,
 } from "../evaluation-report";
-import { SourceList, UsedGraph } from "../graph-evidence";
+import { ModernSearchDetails, SourceList, UsedGraph } from "../graph-evidence";
 
 const categories: Record<string, string> = { Overall: "Overall", local: "Fact lookup", "multi-hop": "Multi-hop", global: "Global synthesis" };
 
@@ -391,6 +391,7 @@ function QuestionPerformance({ result }: { result: Result }) {
       </p>
       {globalCalls.some(([, count]) => count != null) && <p className="muted">Selector, Map, and Reduce calls are included in Application LLM.</p>}
     </>}
+    <ModernSearchDetails result={result} />
     {result.routing && <p className="muted">Routing: {result.routing.calls} of the application model calls · {seconds(result.routing.seconds)}
       {result.routing.usage && <> · {tokens(result.routing.usage)}</>}</p>}
     {(result.rerank_seconds != null || result.rerank_load_seconds != null) && <p className="muted">

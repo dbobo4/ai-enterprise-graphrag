@@ -1,6 +1,170 @@
 # HelioWorks retrieval and extraction results
 
+## Part 6 · Modern GraphRAG
+
+The comparison uses the unchanged 18-question Golden Set `218b5041f62c2d34388525b52f63625ec95b1aedb8bdcf0a73f29e5c811322f0` and Schema graph `64e1993a8844bfed2fb34a8edb8f08612752a69f52c3f70ae964eca9615ac7a2`. The hypotheses and hybrid selection criteria were recorded in the README before implementation. The evaluation uses GPT-6 Luna for generation and judging, and text-embedding-3-small. Estimated prices as checked on 2026-12-01 are $0.10 ordinary input, $0.01 cache read, $0.125 cache write and $0.50 output per million GPT-6 Luna tokens, plus $0.02 per million embedding tokens. [Chat pricing](https://developers.openai.com/api/docs/models/gpt-6-luna) · [Embedding pricing](https://developers.openai.com/api/docs/models/text-embedding-3-small)
+
+### Fresh answers and judgments
+
+The shared pipeline fingerprint is `84f6e55a2440c3e2b6ba78b4eb3d709261f904571708bdcbd71a00b397738167`; the community snapshot is `873ddde9c29e5b0bf23f8aca529ae18dba9b7c0364739cfb83f367135e290e7f`. Each mode answered all 18 questions with zero application errors. Full answers have Answer Correctness 1. Partial means an answer scored between 0 and 1, with exact application abstentions counted separately. Costs are per 18 questions. Asterisked judge costs sum known amounts only.
+
+The five standalone modes were measured first. Hybrid was added and measured separately. The closure check matched each original 18-row identity to the live runtime, including the question and seed hashes, model and judge settings, shared source fingerprint, and applicable graph and report snapshots. The Hybrid dispatch selects an independent module with its own code hash. The existing generation and judging paths remain bound to the same fingerprint.
+
+| Mode | Source Recall | Contextual Recall | Faithfulness | Correctness | Full / partial / abstained | App LLM calls | Avg. answer seconds | App cost | Judge cost |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Standard | .528 | .419 | .995 | .606 | 5 / 12 / 0 | 18 | 4.03 | $0.002070 | $0.042041 |
+| Local + fallback | .694 | .509 | 1.000 | .672 | 6 / 11 / 0 | 24 | 9.10 | $0.006738 | $0.096609* |
+| Global dynamic | .583 | .483 | .977 | .617 | 3 / 12 / 3 | 65 | 9.60 | $0.015768 | $0.034028 |
+| DRIFT | .722 | .509 | .977 | .472 | 3 / 9 / 6 | 75 | 12.99 | $0.014320 | $0.110178* |
+| PPR | .796 | .568 | 1.000 | .611 | 5 / 9 / 4 | 18 | 8.24 | $0.008219 | $0.145328* |
+| Hybrid (Local + Global) | .926 | .674 | .944 | .756 | 8 / 8 / 2 | 69 | 7.97 | $0.010748 | $0.112699* |
+
+| Mode | Fact lookup | Multi-hop | Global synthesis | App input / output tokens | Embedding calls / tokens | Vector searches / Neo4j queries |
+|---|---:|---:|---:|---:|---:|---:|
+| Standard | .817 | .600 | .400 | 8,656 / 2,372 | 18 / 902 | 18 / 0 |
+| Local + fallback | .817 | .800 | .400 | 42,424 / 2,970 | 24 / 1,209 | 24 / 108 |
+| Global dynamic | .717 | .650 | .483 | 111,962 / 5,808 | 0 / 0 | 0 / 18 |
+| DRIFT | .333 | .617 | .467 | 167,421 / 6,632 | 22 / 1,311 | 22 / 150 |
+| PPR | .600 | .717 | .517 | 56,699 / 2,959 | 18 / 902 | 18 / 90 |
+| Hybrid (Local + Global) | .833 | .750 | .683 | 142,368 / 7,694 | 18 / 902 | 18 / 201 |
+
+Category scores are mean Answer Correctness. Standard and Local each also had one zero-scoring non-abstention. Global Faithfulness and Original Evidence Faithfulness use the 15 rows with Reduce context, with original-evidence mean .892. Q11, Q14 and Q16 had no such context. Document ranking metrics are inapplicable to Global, DRIFT, PPR and Hybrid. Answer time reflects the benchmark's concurrent workload.
+
+### Targeted judge recovery
+
+The original checkpoints marked 16 failed scores, with saved answers and generator contexts for each row. DeepEval 4.3.6 used the original judge and rubric. The first retry kept the 1,800-token application limit. Seven scores recovered at that limit. The other nine returned `LengthFinishReasonError` and recovered on one retry with a 4,096-token limit. The other settings stayed fixed. The table above incorporates the recovered scores. The detailed local `closure-judge-recovery.json` stores the original checkpoints' hashes, results, cap per attempt and reported usage. The original checkpoints and Cloud experiments retain their original scores and identities.
+
+| Mode | Metric | Questions recovered | Original mean and coverage | Updated mean and coverage |
+|---|---|---|---:|---:|
+| Local + fallback | Contextual Precision | Q10, Q11 | .449 · 16/18 | .424 · 18/18 |
+| DRIFT | Faithfulness | Q12 | .975 · 17/18 | .977 · 18/18 |
+| PPR | Contextual Precision | Q03, Q07, Q09, Q10, Q11, Q15, Q18 | .298 · 11/18 | .282 · 18/18 |
+| Hybrid | Contextual Precision | Q09, Q10, Q12 | .497 · 15/18 | .467 · 18/18 |
+| Hybrid | Faithfulness | Q09, Q10, Q12 | .933 · 15/18 | .944 · 18/18 |
+
+Recovery used 49 judge calls with reported usage, including the truncated responses, for an estimated $0.03638836. No searches ran. Judge totals remain partial for Local, DRIFT, PPR and Hybrid because original costs are known for 16, 17, 11 and 15 rows respectively. The two Pure Local Q10/Q11 rows replay the identical saved Local answers and contexts and can use those exact recovered Precision scores without extra calls. All 108 original Correctness scores stayed intact.
+
+### Hypotheses and the measured hybrid pair
+
+DRIFT beat Local + fallback on Q07, Q09, Q10, Q15 and Q18, lost on eight questions, and tied five. It recovered a cost-centre passage on Q15 but missed the incident-to-project link, and improved Q09 and Q18 by bringing together evidence from multiple documents. Q12 tied Local, Q16 fell slightly, and Q17 abstained. DRIFT tied the zero on Q02 and abstained on Q14 even though it retrieved the expected document. Local handled the short Q05 and Q08 chains better. Additional search work improved some synthesis questions without improving the overall mean.
+
+PPR won five, lost six and tied seven against Local + fallback. Against Pure Local at the same no-fallback policy, PPR won six and lost two. Its overall .611 exceeded Pure Local's .500, while its multi-hop .717 trailed Pure Local's .733. On Q02, PPR admitted the access-policy evidence for both the 30-day approval and 5-day renewal deadlines. On Q15 it retrieved some expected sources but abstained. It ranked 31.4 entities on average, with about 9.4 ms for projection and 13.9 ms for the numerical pass. Against DRIFT, PPR won eight questions, lost four and tied six. The methods both improved Q09, Q10 and Q18 relative to Local + fallback, with separate gains on Q07/Q15 for DRIFT and Q02/Q12 for PPR.
+
+The preregistered Correctness rule selected Local + fallback (.6722) and Global dynamic (.6167). PPR at .6111 ranked third. The hybrid runs both retrieval branches before a single generator call. Its Local branch can switch to vector retrieval when graph passages are empty. Its Global branch maps the selected reports and fetches the original verified evidence behind admitted Maps. Verified Global passages reached the final context on 15 questions. Q11, Q14 and Q15 had no admitted Global evidence. The hybrid counts Global-derived documents toward recall only when it verifies their original evidence. Standalone Global counts positive Map-source documents. The hybrid interleaves passages, deduplicates exact text within each document, admits evidence to one shared budget and validates output citations. This pair selection and test use the same Golden Set and are exploratory.
+
+The hybrid gained .083 in Correctness over Local and .139 over Global, and had eight full answers versus six and three respectively. Its largest category gain over Local was in synthesis (.683 versus .400). On multi-hop, Local remained ahead (.800 versus .750). On Q02 the hybrid cited the access policy for both expiry deadlines, raising Correctness from 0 to 1 compared with Local. It cost about 60% more than Local, ran more model and graph calls, and cost less than Global under the observed cache usage. The hybrid implementation fingerprint is `098bf0572b2e14e1242cdea07c2956758d89cd21b1dcd3c12c1e7feab18aecf0`.
+
+The original matched-set Faithfulness was .933 for Hybrid and 1.000 for Local on the same 15 questions. Recovery brought the Hybrid mean to .944 against Local's 1.000 on the same 18 questions. Hybrid Q04 and Q05 each scored .500 and account for the gap in both comparisons. In Q04, the saved generator context includes the operating notes with the 35-minute rollback allowance, its start and end, and separate audit reconciliation. The Hungarian answer uses “when rollback is ordered” and omits the duty engineer as actor. The Local fallback uses the same expression and received 1.000. The document gives one trigger, so the result indicates judge sensitivity to that paraphrase. [Atlas operational notes](../data/seed/meetings/atlas-operations.md)
+
+In Q05, the saved Hybrid context contains the supplier-to-project, project-to-leader and leader-to-HR links. The main answer is supported. Its extra qualification misleadingly suggests the sources only associate the leader indirectly with HR. The judge instead calls the supported name and department a contradiction. Both cases were reviewed against the original documents and actual generator context. The archived results do not store a separate branch-by-branch copy of every admitted passage. The two examples show no missing source or conflicting fact from the two branches. This was an AI-assisted review. [Supplier agreement](../data/seed/vendors/clearid.md) · [Project brief](../data/seed/projects/bridge.md) · [Employee responsibilities](../data/seed/people/roles.md)
+
+### Common index and isolated update
+
+The common index has 34 documents, 170 vector chunks, 74 graph chunks, 59 entities, 32 directed facts and 36 reports. The following reconstructs a first build from recorded or locally counted inputs at the stated full input and output rates.
+
+| Phase | Evidence | Estimated API cost |
+|---|---|---:|
+| Vector chunk embeddings | 11,473 tokens, locally counted from the indexed text | $0.00022946 |
+| Schema extraction | 74 accepted chunk records, 46,425 input and 28,924 output tokens in `feedback3-chunks-1300.json` | $0.01910450 |
+| Entity embeddings | 2,038 tokens, locally counted from the embedding inputs | $0.00004076 |
+| Leiden | 0.66 ms in the matching report build, local CPU | $0 |
+| Community reports | 36 calls, 32,838 input and 7,573 output tokens in 27.57 s | $0.00707030 |
+| **Common first-build estimate** | One full pass over the shared inputs | **$0.02644502** |
+
+The current 36 report IDs, titles and summaries match `feedback4/schema-ordered-index.json` exactly. The later production publish reused all 36 cached reports. The extraction archive combines 58 live, 15 identical-request and one cache result. Earlier failed calls, provider cache usage for those archived builds, and exact original embedding charges are unavailable. The table is a full-rate estimate from the recoverable inputs. Part 6 reused the existing vector, graph and report indexes. DRIFT, PPR and Hybrid require no extra persistent index. PPR's projection and numerical ranking are timed query-time work, while DeepEval and the paired judge are evaluation costs.
+
+The update control added a synthetic Atlas Archive receipt-exception document to temporary Neo4j and Qdrant instances, cloned from the seed-only state. It says that DataLoom supplies archive storage, that Operations uses the Cedar Register, and that unreadable packages must be quarantined within 36 hours of receipt. The fixed query asks for this deadline. The document is excluded from the Golden Set and production. The historical week-four implementation used the vector window for extraction and stopped after graph publication. This paired phase measurement uses the current pipeline and the same new document, which fits into one chunk at either size.
+
+| Phase | Wall seconds | Actual work | Estimated API cost |
+|---|---:|---|---:|
+| Load and split | 0.008 | 1 new vector and 1 new graph chunk | $0 |
+| Vector update | 0.589 | 1 new embedding, 56 tokens, zero removals | $0.00000112 |
+| Extract | 5.122 | 74 archive records reused, 1 fresh call, 529 input / 642 output tokens | $0.00037390 |
+| Publish graph | 0.819 | 1 new entity, 3 updated descriptions, 1 existing fact with new proof, 4 new and 56 reused entity embeddings | $0.00000444 |
+| Local-ready, week-four phase boundary | 6.538 | Shared document, vector, extraction and graph stages | $0.00037946 |
+| Community rebuild | 8.427 | Read and Leiden 0.169 s, 2 report calls and 35 report cache hits | $0.00067420 |
+| Modern-ready | 14.965 | Common pipeline plus community refresh, no additional persistent search index | $0.00105366 |
+
+Local, DRIFT and PPR each retrieved and cited the new document and answered 36 hours. The prototype republishes a graph assembled from archived and newly extracted facts and recalculates the communities. The saved embeddings and reports reduce model work during the rebuild. The checkpoint `evaluation/results/part6-modern/modern-update.json` contains the exact document, question, usage and isolated query results.
+
+To reproduce the update, use empty disposable Neo4j and Qdrant instances on the Compose network. The fixture Neo4j password is `part6-isolated-demo`. Wait for Neo4j to accept Bolt connections before starting the benchmark. The archive must match the source graph snapshot. Use a fresh ignored output directory to preserve the measured checkpoint.
+
+```powershell
+docker run -d --rm --name part6-update-neo4j --network ai-enterprise-graphrag_default --tmpfs /data -e NEO4J_AUTH=neo4j/part6-isolated-demo neo4j:5.26.0
+docker run -d --rm --name part6-update-qdrant --network ai-enterprise-graphrag_default --tmpfs /qdrant/storage qdrant/qdrant:v1.19
+docker compose exec -T backend python -m app.benchmark modern-update --archive /app/evaluation/results/feedback3-chunks-1300.json --output /app/evaluation/results/part6-update-reproduction --isolated-neo4j bolt://part6-update-neo4j:7687 --isolated-qdrant http://part6-update-qdrant:6333
+docker stop part6-update-neo4j part6-update-qdrant
+```
+
+### Blind paired comprehensiveness control
+
+Microsoft Research reported a 78% DRIFT win rate for comprehensiveness in pairwise LLM judgments against Local Search on 50 local questions over more than 5,000 AP News articles. The October 31, 2024 research blog reports the paired preference, which measures a different outcome from Answer Correctness. On HelioWorks, the judge received the question, two anonymous saved answers and their actual evidence in both A/B and B/A order. It could prefer one answer for its supported material facts or return a tie. A disagreement after reversing order is marked order-sensitive. [Microsoft Research](https://www.microsoft.com/en-us/research/blog/introducing-drift-search-combining-global-and-local-search-methods-to-improve-quality-and-efficiency/)
+
+| Comparison | Category | DRIFT wins | Comparator wins | Ties | Order-sensitive / not evaluable |
+|---|---|---:|---:|---:|---:|
+| Local + fallback | Overall | 6 | 7 | 5 | 0 / 0 |
+| Local + fallback | Fact lookup | 0 | 3 | 3 | 0 / 0 |
+| Local + fallback | Multi-hop | 2 | 2 | 2 | 0 / 0 |
+| Local + fallback | Global synthesis | 4 | 2 | 0 | 0 / 0 |
+| Pure Local | Overall | 5 | 5 | 8 | 0 / 0 |
+| Pure Local | Fact lookup | 0 | 0 | 6 | 0 / 0 |
+| Pure Local | Multi-hop | 2 | 2 | 2 | 0 / 0 |
+| Pure Local | Global synthesis | 3 | 3 | 0 | 0 / 0 |
+
+Using all 18 pairs, DRIFT won 33.3% against Local + fallback and 27.8% against Pure Local. Among decisive pairs it won 46.2% and 50.0%, respectively. GPT-6 Luna made 36 judge calls per comparison, estimated at $0.016546 and $0.008428. The small synthetic corpus, mixed question types, different judge and adapted search make this a local test of the claimed direction. The fact lookup subset showed no DRIFT wins. `modern-pairs.json` stores both decisions and costs.
+
+### Four-way routing
+
+The rubric accepts DRIFT as another viable route for Q09, Q12, Q15, Q16, Q17 and Q18. Its previous three-mode decisions remain available for historical runs. The models saw only the question. Each derived row combines a fresh routing decision with the matching answer checkpoint, so its combined elapsed time is a sum of two measurements.
+
+| Router | Standard / Local / Global / DRIFT | Acceptable | Source Recall | Correctness | Combined input / output tokens | Combined estimated cost |
+|---|---:|---:|---:|---:|---:|---:|
+| Auto | 4 / 13 / 1 / 0 | 15/18 | .694 | .678 | 42,682 / 3,237 | $0.006756 |
+| Cost-aware | 11 / 5 / 2 / 0 | 14/18 | .593 | .672 | 34,666 / 3,391 | $0.005680 |
+
+Routing itself cost $0.000443 and $0.000530, respectively. Auto remains the production default because it found more expected documents and accepted routes. Neither variant chose DRIFT on the fixed set. In a separate live Chat probe, Auto chose DRIFT for an overview of receipt versus operational completion that required following named exceptions across archive, onboarding and incident handling. Three follow-ups yielded nine cited sources. A direct archive vendor lookup selected Local. `golden-routing.json` and `live-auto-chat.json` preserve the distinct measurement scopes.
+
+### DRIFT cost decomposition
+
+The fresh 18-question run made 18 selector, 17 primer, 22 refinement and 18 final calls. It performed 22 Local follow-ups and no Standard evidence fallbacks. The measured $0.014320 application estimate is below Global's $0.015768 despite more calls and input tokens. DRIFT's 84,529 cache-read tokens covered about half of its input, while it created 73,749 cache tokens. At uniform full token rates its estimate would be $0.020084.
+
+For the separate live Q12 probe, Cloud readback identified $0.00006305 for selection, $0.00034493 for the primer, $0.00028393 for the follow-up refinement and $0.00037755 for final generation. The 101 embedding tokens add $0.00000202, totaling $0.00107147 at full recorded precision. These are estimated charges for this one live request. `drift-phase-cost-Q12.json` preserves its phase usage and trace binding.
+
+### Langfuse readback
+
+The Cloud API returned 18 saved experiment items for each marked replay: DRIFT `34e9d649ca1ee1c0`, PPR `f9ab6cd0f277eb0b` and Hybrid `00705dbe2abc4379`. Separate live traces confirmed selection, primer, Local follow-up, refinement and the answer for DRIFT `a3d8ca708b8e7985`, anchors, projection, PageRank and evidence for PPR `ecf80bb42d467fc5`, and both retrieval branches, shared evidence and one final answer for Hybrid `ce8493e91bb1b02c`. All three live traces included DeepEval. An additional live DRIFT trace recorded a run that ended before follow-up. The local `cloud-verified.json` records the SDK readback. The replay items carry their original scores and identity.
+
+### Part 6 reproduction
+
+With the seed indexes ready, run the five standalone modes first. Run the fixed Local–Global hybrid and the paired and routing controls from the same directory.
+
+```powershell
+docker compose exec -T backend python -m app.benchmark modern --output /app/evaluation/results/part6-modern --modes standard local-graph global-graph drift ppr
+docker compose exec -T backend python -m app.benchmark modern --output /app/evaluation/results/part6-modern --modes pure-local hybrid
+docker compose exec -T backend python -m app.benchmark modern-routing --output /app/evaluation/results/part6-modern
+docker compose exec -T backend python -m app.benchmark modern-pairs --output /app/evaluation/results/part6-modern
+```
+
 ## Feedback 4 · Synthesis Golden Set
+
+### Part 5 reproduction
+
+Run the synthesis comparison after synchronizing the seed indexes. The first command uses the three historical main modes. The next commands run optional reranking, pure Local, selector and derived routing controls.
+
+```powershell
+docker compose exec -T backend python -m app.benchmark golden --output /app/evaluation/results/part5-synthesis
+docker compose exec -T backend python -m app.benchmark golden --output /app/evaluation/results/part5-synthesis --modes standard-rerank pure-local
+docker compose exec -T backend python -m app.benchmark golden --output /app/evaluation/results/part5-selectors --modes global-static global-dynamic global-hierarchical
+docker compose exec -T backend python -m app.benchmark golden-routing --output /app/evaluation/results/part5-synthesis
+```
+
+Simple dynamic is the default. Set `GLOBAL_REPORT_SELECTION` to `static`, `dynamic` or `hierarchical` to override it. The optional [reranker](https://huggingface.co/cross-encoder/mmarco-mMiniLMv2-L12-H384-v1) scores the same 12 Qdrant candidates on CPU and keeps four. Its files are cached under the ignored `evaluation/results/reranker/` directory.
+
+With [Langfuse configured](rag_graphrag_architecture.md#langfuse-cloud-setup), use the following command to replay completed checkpoints. It labels the replay, and Cloud visibility can be checked in **Experiments**.
+
+```powershell
+docker compose exec -T backend python -m app.benchmark golden --output /app/evaluation/results/part5-synthesis --export-experiment
+```
 
 Current Golden Set SHA-256 `218b5041f62c2d34388525b52f63625ec95b1aedb8bdcf0a73f29e5c811322f0`. Q01–Q08 and Q13–Q16 retain their definitions. The six synthesis questions cover recovery and reconciliation, delivery and technical acceptance, safe retries, governance across policies, archive handoff and evidence of onboarding completion. The earlier 18-question definitions remain available separately. [Current questions](questions.json) · [Archived questions](questions.part5-v1.json)
 
@@ -358,7 +522,13 @@ python -m app.benchmark local-evidence --seed-dir data/seed --questions evaluati
 python -m app.benchmark static-global --seed-dir data/seed --questions evaluation/questions.json --output evaluation/results
 ```
 
-To repeat the historical Global controls on the 2,600-profile graph, run `python -m app.benchmark part4 --seed-dir data/seed --questions evaluation/questions.json --output evaluation/results/feedback3-part4 --archive evaluation/results/feedback3-chunks-2600.json` against its matching reports. The archived 650-profile measurements belong to a different snapshot. Use a matching isolated 650-profile graph and `extraction.json` to repeat that experiment.
+Use the archived questions and matching reports for historical Part 4. The command checkpoints answers, phase timings and Map results, and supports `--answers PATH` for compatible saved Standard and Local answers.
+
+```powershell
+python -m app.benchmark part4 --seed-dir data/seed --questions evaluation/questions.part5-v1.json --output evaluation/results/part4-1300 --archive evaluation/results/feedback3-chunks-1300.json
+```
+
+For the 2,600-character control, select its matching reports and extraction archive `feedback3-chunks-2600.json` and a separate output directory. The 650-character control requires its own isolated graph and `extraction.json`.
 
 The 1300-profile checkpoints are `production-1300-index.json`, `local-evidence-64e1993a8844.json` and `static-global-64e1993a8844.json`. Local evidence trials preserve answer hashes and the per-question content review. Static Global retains each structured Map reply, the report identity, selection and Reduce cost. The alternative prompt and trial are recorded under `1300-map-matching-pilot.json` and `matching-control-1300/`. For the historical `feedback3-local` scoring replay, point the backend at the matching graph snapshot and chunk profile. On resume, the Local benchmark reruns retrieval for each score using the saved query vectors. It checks the context, sources, subgraph, retrieval diagnostics and search counts against the checkpoint before reusing an answer. Changed inputs or retrieval require a separate output directory. `feedback3-chunks-*.json` contains the separate extraction checkpoints. `feedback3-local-baseline.json` preserves the old and new graph contexts for the same query vectors. `feedback3-answers-*.json` stores per-snapshot contexts, answers and costs. `feedback3-content-review.json` records per-question grades and exact answer hashes. `feedback3-global-2600.json`, `feedback3-routing.json`, `feedback3-multistep.json` and `feedback3-index-2600.json` preserve the final measured runs.
 

@@ -1,5 +1,5 @@
-import type { GraphEvidence, GraphNode, Source } from "./chat-stream";
-import { retrievalSummary } from "./evaluation-report";
+import type { GraphEvidence, GraphNode, SearchDetails, Source } from "./chat-stream";
+import { evaluationNames, retrievalSummary, type EvaluationMode } from "./evaluation-report";
 
 export function SourceList({ sources }: { sources: Source[] }) {
   return <ul>{sources.map(source => <li key={source.reference}>
@@ -37,4 +37,28 @@ export function UsedGraph({ subgraph, retrieval, expanded = false }: GraphEviden
     </ul>}
     {nodes.size === 0 && <p className="muted">No graph evidence was included.</p>}
   </details>;
+}
+
+export function ModernSearchDetails({ result }: { result: SearchDetails }) {
+  const drift = result.drift_retrieval;
+  const ppr = result.ppr_retrieval;
+  return <>
+    {drift && <details className="evaluation-subsection">
+      <summary>DRIFT exploration</summary>
+      <p className="muted">{drift.reports_selected} reports admitted to the primer · {drift.context_tokens} final context tokens</p>
+      <p className="muted">Application calls · Selector {drift.selection_calls} · Primer {drift.primer_calls} ·
+        Refinement {drift.refinement_calls} · Final {drift.final_calls}</p>
+      <ol>{drift.steps.map(step => <li key={step.question}>
+        {step.question}
+        {step.vector_fallback && <p className="muted">Standard evidence search</p>}
+        {step.quote && <blockquote>{step.quote}<br /><cite>{step.reference}</cite></blockquote>}
+      </li>)}</ol>
+      <p className="muted">Stopped · {drift.stop_reason}</p>
+    </details>}
+    {ppr && <p className="muted">Personalized PageRank · Damping {ppr.damping} · {ppr.ranked_entities} ranked entities ·
+      Projection {(ppr.projection_seconds * 1000).toFixed(1)} ms · Ranking {(ppr.pagerank_seconds * 1000).toFixed(1)} ms</p>}
+    {result.hybrid_modes && <p className="muted">
+      Retrieval branches · {result.hybrid_modes.map(mode => evaluationNames[mode as EvaluationMode] ?? mode).join(" and ")}
+    </p>}
+  </>;
 }

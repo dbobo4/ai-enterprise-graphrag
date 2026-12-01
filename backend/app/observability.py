@@ -174,15 +174,16 @@ def _cloud_experiment(identity: dict, questions: list["Question"], evaluate: Cal
         return scores
 
     metadata = {"mode": mode, "measurement": "replayed" if replay else "live"}
-    for field in ("corpus", "golden_set", "graph_snapshot", "community_snapshot"):
+    for field in ("corpus", "golden_set", "graph_snapshot", "community_snapshot", "hybrid"):
         if field in identity:
             metadata[field] = json.dumps(identity[field], ensure_ascii=False)
     settings = identity.get("settings", {})
     fields = ("chat_model", "embedding_model", "judge_model", "local_top_k", "local_hops", "local_token_budget",
-              "graph_chunk_size", "pipeline_sha256")
+              "graph_chunk_size", "pipeline_sha256", "drift", "ppr")
     for field in fields:
         if field in settings:
-            metadata[field] = str(settings[field])
+            value = settings[field]
+            metadata[field] = json.dumps(value, ensure_ascii=False) if isinstance(value, dict) else str(value)
     run = client.run_experiment(name=f"HelioWorks {mode}", data=data, task=task, evaluators=[item_scores],
                                 run_evaluators=[run_scores], metadata=metadata, max_concurrency=workers)
     if export_rejected or not run.experiment_url or len(run.item_results) != len(questions) or not client.auth_check():

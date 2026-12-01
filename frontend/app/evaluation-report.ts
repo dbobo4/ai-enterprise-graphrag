@@ -1,10 +1,10 @@
 import type { GraphEvidence, Retrieval, RoutedMode, SearchDetails, SearchMode, Source, Subgraph, TokenUsage } from "./chat-stream";
 
-export const searchModes: SearchMode[] = ["standard", "multi-step", "local-graph", "global-graph", "auto"];
-export const comparisonModes = ["standard", "local-graph", "global-graph"] as const;
-export const additionalModes = ["multi-step", "auto"] as const;
+export const searchModes: SearchMode[] = ["standard", "multi-step", "local-graph", "global-graph", "drift", "ppr", "auto"];
+export const comparisonModes = ["standard", "local-graph", "global-graph", "drift"] as const;
+export const additionalModes = ["multi-step", "auto", "ppr"] as const;
 export const experimentalModes = ["pure-local", "standard-rerank", "auto-cost",
-  "global-static", "global-dynamic", "global-hierarchical"] as const;
+  "global-static", "global-dynamic", "global-hierarchical", "hybrid"] as const;
 export const supplementaryModes = [...additionalModes, ...experimentalModes];
 export type EvaluationMode = SearchMode | typeof supplementaryModes[number];
 
@@ -14,6 +14,7 @@ export const evaluationNames: Record<EvaluationMode, string> = {
   "standard-rerank": "Standard RAG + reranking", "auto-cost": "Cost-aware Auto",
   "global-static": "Global · static", "global-dynamic": "Global · dynamic",
   "global-hierarchical": "Global · hierarchical",
+  drift: "DRIFT GraphRAG", ppr: "PPR GraphRAG", hybrid: "Hybrid",
 };
 
 const deterministic = "Deterministic (custom)";
@@ -120,7 +121,7 @@ export function scoreLabel(result: Result, key: string, mode: EvaluationMode) {
   if (key === "source_faithfulness" && !global && route !== "auto" && route !== "auto-cost") {
     return "Not applicable";
   }
-  if ((key === "mrr" || key === "ndcg") && (global || route === "multi-step" || result.metrics?.[key])) {
+  if ((key === "mrr" || key === "ndcg") && (global || ["multi-step", "drift", "ppr", "hybrid"].includes(route) || result.metrics?.[key])) {
     return "Not applicable";
   }
   return "Not measured";
@@ -145,7 +146,8 @@ export function totalApiCost(result: Performance) {
 
 export function evidenceStatus(status: string, mode?: EvaluationMode) {
   if (status === "insufficient" && mode?.startsWith("global-")) return "Insufficient report evidence";
-  if (status === "insufficient" && (mode === "local-graph" || mode === "pure-local")) return "Insufficient graph evidence";
+  if (status === "insufficient" && (mode === "local-graph" || mode === "pure-local" || mode === "ppr")) return "Insufficient graph evidence";
+  if (status === "insufficient" && (mode === "drift" || mode === "hybrid")) return "Insufficient original evidence";
   return evidenceStatuses[status] ?? status;
 }
 
@@ -257,7 +259,10 @@ export function canDownloadReport(evaluations: Evaluations): evaluations is Comp
   if (!baseline || !baseline.corpus.fingerprint || baseline.corpus.chunks < 1 || baseline.results.length === 0) return false;
   const { results } = baseline;
   if (new Set(results.map(item => item.id)).size !== results.length) return false;
-  if (evaluations["local-graph"]?.graph_snapshot !== evaluations["global-graph"]?.graph_snapshot) return false;
+  const graph = evaluations["global-graph"];
+  if (evaluations["local-graph"]?.graph_snapshot !== graph?.graph_snapshot ||
+      evaluations.drift?.graph_snapshot !== graph?.graph_snapshot ||
+      evaluations.drift?.community_snapshot !== graph?.community_snapshot) return false;
   return comparisonModes.every(mode => matchesComparison(evaluations[mode], mode, baseline));
 }
 
@@ -266,7 +271,7 @@ function quote(text: string) {
 }
 
 export function evaluationReport(evaluations: Evaluations): string {
-  if (!canDownloadReport(evaluations)) throw new Error("Run all three comparison modes on the same corpus and questions.");
+  if (!canDownloadReport(evaluations)) throw new Error("Run all four comparison modes on the same corpus and questions.");
   const baseline = evaluations.standard;
   // Optional runs appear in the export only when they used the same corpus and questions.
   const runs: Evaluations = {};
@@ -276,7 +281,8 @@ export function evaluationReport(evaluations: Evaluations): string {
     const graph = evaluations["global-graph"];
     if ((mode === "auto" || mode === "auto-cost" || mode.startsWith("global-") && mode !== "global-graph") &&
         (run?.graph_snapshot !== graph.graph_snapshot || run?.community_snapshot !== graph.community_snapshot)) continue;
-    if (mode === "pure-local" && run?.graph_snapshot !== graph.graph_snapshot) continue;
+    if (["pure-local", "ppr", "hybrid"].includes(mode) && run?.graph_snapshot !== graph.graph_snapshot) continue;
+    if (mode === "hybrid" && run?.community_snapshot && run.community_snapshot !== graph.community_snapshot) continue;
     if (matchesComparison(run, mode, baseline)) {
       runs[mode] = run;
       modes.push(mode);
@@ -289,6 +295,7 @@ export function evaluationReport(evaluations: Evaluations): string {
     "- Standard RAG uses one vector search with top_k=4.",
     "- Local Graph RAG searches entity neighborhoods and uses Standard RAG when the graph evidence is insufficient. Individual answers identify that fallback.",
     "- Global Graph RAG maps community reports, ranks useful partial answers and synthesizes the strongest evidence.",
+    "- DRIFT selects community reports to guide bounded Local follow-ups and answers from the original passages found.",
     "",
     "Source Recall measures the fraction of expected documents retrieved. MRR and NDCG use distinct documents in first-occurrence order where a source ranking is available. Model usage comes from provider responses.", "",
     "## Results", "",

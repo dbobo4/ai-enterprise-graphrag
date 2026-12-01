@@ -1,6 +1,6 @@
 # Enterprise GraphRAG
 
-A knowledge assistant for company documents and uploads with Standard RAG, Multi-step RAG, Local Graph RAG, Global Graph RAG and automatic routing. Answers include source citations.
+A knowledge assistant for company documents and uploads with Standard RAG, Multi-step RAG, Local Graph RAG, Global Graph RAG, DRIFT, PPR and automatic routing. Answers include source citations.
 
 ## Architecture & Design
 
@@ -62,7 +62,9 @@ docker compose up -d --no-deps backend
 
 `EXTRACTION_MODE=schema` is the default. Set it to `free` for open extraction, or select `--mode free --measure-only --output PATH` for a run that saves extraction results without publishing them. Both modes use the same chunking, deduplication, Neo4j store and searches.
 
-## Part 1  Naive RAG
+Optional setup: [Langfuse Cloud](evaluation/rag_graphrag_architecture.md#langfuse-cloud-setup) · [Trusted certificates for HTTPS inspection](evaluation/rag_graphrag_architecture.md#https-inspection)
+
+## Part 1 – Naive RAG
 
 - Next.js frontend, FastAPI backend
 - Multi-stage Docker, Docker Compose
@@ -81,7 +83,7 @@ docker compose up -d --no-deps backend
 
 Use **Download evaluation report** to save a separate `evaluation-run.md`. The historical comparisons are in [evaluation/baseline_answers.md](evaluation/baseline_answers.md).
 
-## Part 2 Graph & Schema
+## Part 2 – Graph & Schema
 
 - Neo4j document and chunk graph with `CONTAINS` and `NEXT_CHUNK` links
 - Typed business entities and edges with exact source quotes in the automatic graph
@@ -95,10 +97,10 @@ Use **Download evaluation report** to save a separate `evaluation-run.md`. The h
 
 Source coverage measures how many expected source documents were retrieved. Answer correctness requires a separate review.
 
-## Part 3 Extraction & Local Search
+## Part 3 – Extraction & Local Search
 
 - Schema-guided entity and relationship extraction with literal source verification and conservative deduplication
-- Neo4j vector indexes for concrete entity types, bounded graph traversal and a token-limited context
+- Neo4j entity vector search, bounded graph traversal and a token-limited context
 - Evidence-aware Local search with Standard document fallback and a display of the sources used for the final answer
 - Three-mode seed evaluation with a separate downloadable run report
 
@@ -109,88 +111,41 @@ Source coverage measures how many expected source documents were retrieved. Answ
 - Multi-step finished Q02 with insufficient evidence. Question-level results and extraction experiments are in [the benchmark report](evaluation/baseline_answers.md).
 - In matched source audits, distribution-guided DEQC found 11 vs. 6 errors on HelioWorks and 20 vs. 16 on A Christmas Carol compared with density. Automatic repairs remained unreliable. DEQC stays experimental and outside the application. [DEQC research results](evaluation/deqc.md)
 
-## Part 4 Communities & Global Search
+## Part 4 – Communities & Global Search
 
-- Hierarchical Leiden groups the extracted business graph and records isolated entities as singletons. Neo4j stores memberships, hierarchy and community reports with verified source references.
-- **Global Graph RAG** uses the current community reports. Its selectors share one Map and Reduce path. Reports preserve verified evidence and fit original source passages within the report budget.
-- **Auto** chooses Standard, Local or Global from the question and shows the selected mode. Multi-step remains directly selectable.
-- The Part 4 benchmark compares Standard, Local and Global on the original 12 built-in questions. Auto and Multi-step can be included as additional runs.
+- Hierarchical Leiden groups the business graph and retains isolated entities as singleton communities.
+- Source-backed community reports feed Global Map–Reduce with static and dynamic report selectors.
+- Auto initially routed questions to Standard, Local or Global search.
 
-On the 1,300-character HelioWorks graph, Leiden finds 33 level-0 communities and three child communities. Static selection considers all 33 roots, including the 28 singleton communities. [Archived 12-question results](evaluation/baseline_answers.md#previous-12-question-results)
+### Results and observations
 
-The archived HelioWorks graph has 60 entities, 31 business relationships and 29 isolated entities. At resolution 1.0, seed 42 and size threshold 8, Leiden found 34 level-0 communities and three level-1 communities. Weighted modularity was 0.633 at level 0. Its 34 reports cover the graph. The level-1 view uses 36 reports because it retains branches that ended at level 0. The first build generated all 37 reports in 111 seconds with 16,906 reported tokens. [Part 4 measurements and experiments](evaluation/baseline_answers.md)
-
-The historical Part 4 comparison finished all 36 runs. Standard, Local and Global reached 62.5%, 66.7% and 69.4% required-document coverage respectively. The separate content review found 5, 6 and 3 fully correct answers out of 12. Auto's live routing decisions met the preset criteria on 8 of 12 questions. [Question-level results](evaluation/baseline_answers.md#communities-routing-and-global-controls)
-
-With the project virtual environment active, the following PowerShell command recomputes the community statistics and ten-document estimates from the existing extraction archive.
-
-```powershell
-$env:PYTHONPATH = "backend"
-python -m app.benchmark part4-stats --seed-dir data/seed --archive evaluation/results/feedback3-chunks-1300.json
-```
-
-With backend settings loaded in the shell and the built-in vector, graph and community indexes ready, run the model comparisons and controlled experiments.
-
-```powershell
-python -m app.benchmark part4 --seed-dir data/seed --questions evaluation/questions.part5-v1.json --output evaluation/results/part4-1300 --archive evaluation/results/feedback3-chunks-1300.json
-```
-
-This command makes API calls and checkpoints answers, phase measurements and reusable Map outputs in the selected output directory's `part4.json`. With `--answers PATH`, it can import already measured Standard and Local answers from the same setup.
+- On the historical 12-question set, Standard, Local and Global found 62.5%, 66.7% and 69.4% of required documents. They produced 5, 6 and 3 fully correct answers respectively. Broader document coverage alone did not guarantee a more complete answer. [Part 4 measurements and reproduction](evaluation/baseline_answers.md#communities-routing-and-global-controls)
 
 ## Part 5 – Evaluation & Observability
 
-The HelioWorks Golden Set extends the original 12 questions to 18, with six fact lookups, six multi-hop questions and six synthesis questions. Global questions focus on cross-document themes, patterns and responsibilities. Evaluation uses the built-in corpus. The question file supplies references to the judges after search and answer generation. Run the three main modes from the [Evaluation page](http://127.0.0.1:3000/evaluate) or use the resumable CLI.
+- An 18-question Golden Set covers fact lookup, multi-hop and global synthesis, with deterministic retrieval metrics and DeepEval answer and context metrics.
+- Seed-only Langfuse experiments show search and judge traces. Tokens, time and estimated API costs are tracked separately for generation and judging.
+- Standard includes an optional multilingual reranker. The graph supports both Schema and Free extraction, with Schema as the default.
 
-```powershell
-docker compose exec -T backend python -m app.benchmark golden --output /app/evaluation/results/part5-synthesis
-```
+### Results and observations
 
-The report includes document-level Source Recall, MRR and NDCG at four distinct ranked documents when a document ranking exists. DeepEval scores Contextual Recall, Precision and Relevancy, then separately measures Faithfulness, Answer Relevancy and rubric-based Answer Correctness. Global also measures Source Faithfulness against the original quotations and passages admitted to the selected reports when their provenance can be verified. Search and judging have separate token, cost and timing figures. [Golden Set](evaluation/questions.json) · [Measurements](evaluation/baseline_answers.md)
+- On the synthesis set, Answer Correctness was .617 for Standard, .694 for Local with fallback and .628 for Global with simple dynamic selection. Adding original passages to community reports recovered both access deadlines in Q02. Simple dynamic selection cut Global application calls from 610 to 67 on the same reports.
+- Reranking improved average Standard correctness on the archived set, with fewer answers receiving a full grade. It remains optional. [Part 5 measurements and reproduction](evaluation/baseline_answers.md#feedback-4--synthesis-golden-set)
 
-On the archived first 18-question set, average answer correctness was 0.594 for Standard, 0.728 for Local with fallback and 0.433 for Global. Global's Reduce faithfulness was 0.981 on the 13 questions with context. The high entailment score includes a correctly quoted duration for the wrong event. Reranking improved Standard's ranking and average correctness, with fewer answers receiving a full grade. The limited synthetic set and the judge's scoring variation constrain these results. [Archived question set](evaluation/questions.part5-v1.json) · [18-question comparison](evaluation/baseline_answers.md#part-5--18-question-golden-set)
+## Part 6 – Modern GraphRAG
 
-On the current synthesis set, Answer Correctness was .617 for Standard, .694 for Local with fallback and .628 for Global with simple dynamic selection. Static Global scored .528 on the same reports. Simple dynamic reduced Global application calls from 610 to 67 and preserved the two access deadlines in the Q02 regression. The paired controls also show the reference sources lost during selection and the 12-month detail omitted by Map in the simple selector's numeric Q12 run. [Synthesis measurements](evaluation/baseline_answers.md#feedback-4--synthesis-golden-set)
+- DRIFT is the primary modern search direction and the fourth Auto route. PPR is a standalone mode, and the measured Local–Global hybrid is available as an Evaluation and CLI control.
 
-The Standard control keeps four chunks from a common pool of 12 Qdrant candidates. The optional reranker scores those same candidates against the question and supplies the new top four. Its Apache-2.0 multilingual cross-encoder runs locally on CPU. The model assets are cached under the ignored `evaluation/results/reranker/` directory on first use. The normal Chat Standard mode keeps its current ranking. [Reranker model](https://huggingface.co/cross-encoder/mmarco-mMiniLMv2-L12-H384-v1)
+### Before implementation
 
-```powershell
-docker compose exec -T backend python -m app.benchmark golden --output /app/evaluation/results/part5-synthesis --modes standard-rerank pure-local
-```
+Before implementation, we chose DRIFT to test whether community-level orientation followed by targeted Local evidence searches helps questions that need both synthesis and verification. We expect little added value and greater cost on direct lookups Q02 and Q14, and expect Local to suffice for the short chains in Q05 and Q08. We expect targeted follow-ups to help Q15 and Q16, with the most informative comparisons on Q09, Q12, Q17 and Q18. DRIFT should require more model calls than direct Standard or Local search, and its cost and quality relative to Global are empirical questions. PPR should be most useful on multi-hop questions where score propagation can reach evidence missed by bounded Local traversal, although the sparse graph and isolated entities may limit it. We expect no automatic PPR improvement on lookups or corpus-wide synthesis, and PageRank itself has no model calls. The registered DRIFT limits are two follow-up rounds and four Local searches.
 
-Production uses simple dynamic selection. It matches hierarchical selection on overall answer correctness, keeps more reference sources and requires fewer calls. Compare all three selectors over the same graph and reports with a separate output directory. Set `GLOBAL_REPORT_SELECTION` to `static`, `dynamic` or `hierarchical` to override the default search mode's report selection.
+### Results and observations
 
-```powershell
-docker compose exec -T backend python -m app.benchmark golden --output /app/evaluation/results/part5-selectors --modes global-static global-dynamic global-hierarchical
-```
+DRIFT sits between Local traversal and Global synthesis: it uses the shared Neo4j graph and starts from relevant community reports. Extraction, embeddings, Leiden and report generation happen during indexing and are shared across modes. At query time the adaptation selects reports with the existing LLM selector in place of HyDE and report embeddings. The primer guides bounded Local follow-ups, and one generator answers from verified original passages. DRIFT helped on Q09, Q15 and Q18, lost on the short Q05 and Q08 chains, and abstained on Q17. The predicted gains held for some questions, with overall Correctness of .472 against Local's .672. Use DRIFT selectively for questions that need an overview and dependent evidence checks.
 
-The router control makes new route decisions and combines them with the saved answers for the selected modes. The checkpoint identifies this as a derived comparison. The Evaluation page can also run the two Auto variants end to end.
+- **Paired control.** DRIFT won 6 of 18 completeness comparisons with Local plus fallback, including ties in the denominator. The Microsoft Research result was a 78% paired preference in a different benchmark. [Original research post](https://www.microsoft.com/en-us/research/blog/introducing-drift-search-combining-global-and-local-search-methods-to-improve-quality-and-efficiency/)
+- **PPR and Hybrid.** PPR led standalone Source Recall at .796, with mixed correctness gains. The Local–Global hybrid raised Correctness to .756 and Source Recall to .926 on the same Golden Set used to select the pair. It remains experimental.
+- **Cost.** DRIFT, PPR and Hybrid reuse the common indexes. Across 18 answers DRIFT cost an estimated $0.014320, Local $0.006738 and Hybrid $0.010748. Adding one document took 6.538 s and $0.00037946 through the Local-ready phase, and 14.965 s and $0.00105366 with community refresh.
 
-```powershell
-docker compose exec -T backend python -m app.benchmark golden-routing --output /app/evaluation/results/part5-synthesis
-```
-
-### Langfuse Cloud setup
-
-1. Sign in to [Langfuse Cloud](https://cloud.langfuse.com) and create an **Enterprise GraphRAG** project.
-2. In the project settings, open **API Keys** and create a key pair. In the local `.env` file, place the public value in `LANGFUSE_PUBLIC_KEY` and the secret value in `LANGFUSE_SECRET_KEY`. Set `LANGFUSE_BASE_URL` to `https://cloud.langfuse.com` or to the official endpoint of your project's region.
-3. Recreate the backend so it reads the updated environment.
-
-   ```powershell
-   docker compose up -d --no-deps --force-recreate backend
-   ```
-
-4. Run one of the modes in Evaluation for live tracing, or replay a completed local comparison below. A replay publishes the saved metrics and answers with a replay label.
-
-   ```powershell
-   docker compose exec -T backend python -m app.benchmark golden --output /app/evaluation/results/part5-synthesis --export-experiment
-   ```
-
-5. In Langfuse, open **Experiments**, select `HelioWorks standard`, `HelioWorks local-graph` or `HelioWorks global-graph`, and inspect the item results and traces. A live run includes phase observations and model calls. The export status remains pending until Cloud visibility is checked.
-
-Local Evaluation and its checkpoints are available without keys. Langfuse experiments are restricted to the maintained synthetic seed corpus and Golden Set. [SDK experiments](https://langfuse.com/docs/evaluation/experiments/experiments-via-sdk) · [Regional endpoints](https://langfuse.com/security/data-regions)
-
-For a network that performs HTTPS inspection, the backend build accepts the local trusted root certificate as a BuildKit secret. Use your trusted PEM path in place of `trusted-root.pem`. The resulting local image uses that certificate for both dependency installation and runtime HTTPS verification.
-
-```powershell
-docker build --secret id=local_ca,src=trusted-root.pem -t ai-enterprise-graphrag-backend:latest backend
-```
+[Part 6 measurements and reproduction](evaluation/baseline_answers.md#part-6--modern-graphrag) · [DRIFT and PageRank architecture](evaluation/rag_graphrag_architecture.md#drift-retrieves-details-after-a-community-level-orientation)

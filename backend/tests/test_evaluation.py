@@ -108,7 +108,8 @@ class EvaluationTests(unittest.TestCase):
         answer = Mock(return_value=reply)
         result = run_evaluation(QUESTIONS[8:9], answer, system="auto")
         row, = result["results"]
-        self.assertEqual(row["acceptable_modes"], ["global-graph", "local-graph"])
+        self.assertEqual(row["acceptable_modes"], ["global-graph", "local-graph", "drift"])
+        self.assertEqual(evaluation.acceptable_modes(QUESTIONS[8], allow_drift=False), ["global-graph", "local-graph"])
         self.assertEqual(row["routed_mode"], "global-graph")
         self.assertEqual(row["error"], "Rebuild the community reports.")
         self.assertEqual(result["summary"]["successful"], 0)

@@ -41,14 +41,14 @@ function fixtures(modes = comparisonModes) {
   return runs;
 }
 
-test("report requires Standard, Local and Global with the same corpus and questions", () => {
+test("report requires Standard, Local, Global and DRIFT with the same corpus and questions", () => {
   const runs = fixtures();
-  assert.deepEqual(comparisonModes, ["standard", "local-graph", "global-graph"]);
+  assert.deepEqual(comparisonModes, ["standard", "local-graph", "global-graph", "drift"]);
   assert.equal(canDownloadReport(runs), true);
   for (const mode of comparisonModes) {
     const missing = { ...runs }; delete missing[mode];
     assert.equal(canDownloadReport(missing), false);
-    assert.throws(() => evaluationReport(missing), /Run all three/);
+    assert.throws(() => evaluationReport(missing), /Run all four/);
   }
   for (const change of [
     run => { run.system = "standard"; },
@@ -63,7 +63,7 @@ test("report requires Standard, Local and Global with the same corpus and questi
     run => { run.completed_at = ""; },
     run => { run.results[1].id = run.results[0].id; },
   ]) {
-    for (const mode of ["local-graph", "global-graph"]) {
+    for (const mode of ["local-graph", "global-graph", "drift"]) {
       const changed = fixtures();
       change(changed[mode]);
       assert.equal(canDownloadReport(changed), false);
@@ -73,7 +73,11 @@ test("report requires Standard, Local and Global with the same corpus and questi
   runs["global-graph"].graph_snapshot = "v2";
   assert.equal(canDownloadReport(runs), false);
   runs["global-graph"].graph_snapshot = "v1";
+  runs.drift.graph_snapshot = "v1";
   assert.equal(canDownloadReport(runs), true);
+  runs.drift.community_snapshot = "changed";
+  assert.equal(canDownloadReport(runs), false);
+  runs.drift.community_snapshot = runs["global-graph"].community_snapshot;
   for (const mode of comparisonModes) runs[mode].results[1].id = runs[mode].results[0].id;
   assert.equal(canDownloadReport(runs), false);
 });
@@ -140,15 +144,15 @@ test("observations name actual missing documents and keep at most two examples p
     runs[mode].summary = summarize(results);
   }
   const observations = evaluationReport(runs).split("## Missing evidence\n")[1];
-  assert.equal(observations.split("\n").filter(line => line.startsWith("- ")).length, 6);
+  assert.equal(observations.split("\n").filter(line => line.startsWith("- ")).length, 2 * comparisonModes.length);
   assert.match(observations, /Missing: fixture\/source-0\.md/);
-  assert.match(observations, /Showing 6 examples from 15 evidence gaps/);
+  assert.match(observations, /Showing 8 examples from 20 evidence gaps/);
   for (const label of ["Standard RAG", "Local Graph RAG", "Global Graph RAG"]) assert.ok(observations.includes(label));
 });
 
 test("Auto reports distinguish wrong routes and unavailable decisions from answer errors", () => {
   const runs = fixtures([...comparisonModes, ...supplementaryModes]);
-  for (const mode of ["local-graph", "global-graph", "auto"]) runs[mode].graph_snapshot = "current";
+  for (const mode of ["local-graph", "global-graph", "auto", "drift", "ppr", "hybrid"]) runs[mode].graph_snapshot = "current";
   const [first, second] = runs.auto.results;
   Object.assign(first, { acceptable_modes: ["local-graph"], routed_mode: "local-graph", error: "Graph unavailable" });
   Object.assign(second, { acceptable_modes: ["global-graph"], routed_mode: "standard", routing: { calls: 1, seconds: 0.29 } });
@@ -196,8 +200,8 @@ test("Only compatible measured runs contribute scores, provenance and costs", ()
     run.golden_set = { sha256: "golden-set-hash", questions: 2 };
     run.settings = { judge_model: "judge", model: "answer" };
   }
-  for (const mode of ["local-graph", "global-graph", "auto", "auto-cost", "pure-local"]) runs[mode].graph_snapshot = "graph-1";
-  for (const mode of ["global-graph", "auto", "auto-cost"]) runs[mode].community_snapshot = "reports-1";
+  for (const mode of ["local-graph", "global-graph", "auto", "auto-cost", "pure-local", "drift", "ppr", "hybrid"]) runs[mode].graph_snapshot = "graph-1";
+  for (const mode of ["global-graph", "auto", "auto-cost", "drift"]) runs[mode].community_snapshot = "reports-1";
   runs["auto-cost"].routing_summary = {
     correct: 1, incorrect: 0, unavailable: 0, accuracy: 1,
     routes: { standard: 1 },

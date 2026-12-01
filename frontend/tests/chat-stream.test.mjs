@@ -12,7 +12,7 @@ test("search selection sends the correct backend mode and keeps streaming source
     calls.push({ path, options });
     return response([frames([sources, { type: "token", text: "Answer" }, done])]);
   });
-  for (const mode of ["standard", "multi-step", "local-graph", "global-graph", "auto"]) {
+  for (const mode of ["standard", "multi-step", "local-graph", "global-graph", "drift", "ppr", "auto"]) {
     const signal = new AbortController().signal;
     const received = [];
     await readChatStream(await requestChat("Who leads Bridge?", mode, signal), event => received.push(event), signal);
@@ -29,10 +29,27 @@ test("search selection sends the correct backend mode and keeps streaming source
   }
   await requestChat("What was approved?", "standard", new AbortController().signal, " ");
   assert.deepEqual(JSON.parse(calls.at(-1).options.body), { question: "What was approved?", top_k: 4, mode: "standard" });
-  for (const mode of ["local-graph", "global-graph", "auto"]) {
+  for (const mode of ["local-graph", "global-graph", "drift", "ppr", "auto"]) {
     await requestChat("What was approved?", mode, new AbortController().signal, "minutes.md");
     assert.deepEqual(JSON.parse(calls.at(-1).options.body), { question: "What was approved?", top_k: 4, mode });
   }
+});
+
+test("stream carries valid DRIFT and PPR diagnostics and rejects incomplete payloads", async () => {
+  const drift = { ...sources, routed_mode: "drift", drift_retrieval: {
+    reports_selected: 3, selection_calls: 1, primer_calls: 1, refinement_calls: 2, final_calls: 1,
+    steps: [{ question: "Who leads Bridge?", quote: "Tamás Fekete", reference: source.reference, vector_fallback: false }],
+    stop_reason: "no new questions", context_tokens: 110,
+  } };
+  const ppr = { ...sources, ppr_retrieval: { damping: 0.85, ranked_entities: 12, projection_seconds: 0.2, pagerank_seconds: 0.02 } };
+  const signal = new AbortController().signal;
+  for (const event of [drift, ppr]) {
+    const received = [];
+    await readChatStream(response([frames([event, done])]), event => received.push(event), signal);
+    assert.deepEqual(received, [event, done]);
+  }
+  await assert.rejects(readChatStream(response([frames([{ ...drift, drift_retrieval: {} }, done])]), () => {}, signal), /Invalid DRIFT/);
+  await assert.rejects(readChatStream(response([frames([{ ...ppr, ppr_retrieval: {} }, done])]), () => {}, signal), /Invalid PPR/);
 });
 
 test("Auto sources preserve the selected mode and Global metrics", async () => {

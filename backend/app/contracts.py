@@ -5,14 +5,14 @@ from typing import Literal, NotRequired
 from typing_extensions import TypedDict
 
 
-SearchMode = Literal["standard", "multi-step", "local-graph", "global-graph", "auto"]
+RoutedMode = Literal["standard", "local-graph", "global-graph", "drift"]
+SearchMode = RoutedMode | Literal["multi-step", "ppr", "auto"]
 GlobalSelection = Literal["static", "dynamic", "hierarchical"]
 GlobalControl = Literal["global-static", "global-dynamic", "global-hierarchical"]
 GLOBAL_CONTROLS: dict[GlobalControl, GlobalSelection] = {
     "global-static": "static", "global-dynamic": "dynamic", "global-hierarchical": "hierarchical",
 }
-EvaluationMode = SearchMode | GlobalControl | Literal["pure-local", "standard-rerank", "auto-cost"]
-RoutedMode = Literal["standard", "local-graph", "global-graph"]
+EvaluationMode = SearchMode | GlobalControl | Literal["pure-local", "standard-rerank", "auto-cost", "hybrid"]
 EvidenceStatus = Literal["complete", "partial", "missing", "insufficient", "error"]
 
 
@@ -99,10 +99,38 @@ class GlobalRetrieval(TypedDict):
     context_tokens: int
 
 
+class DriftStep(TypedDict):
+    question: str
+    quote: str
+    reference: str
+    vector_fallback: bool
+
+
+class DriftRetrieval(TypedDict):
+    reports_selected: int
+    selection_calls: int
+    primer_calls: int
+    refinement_calls: int
+    final_calls: int
+    steps: list[DriftStep]
+    stop_reason: str
+    context_tokens: int
+
+
+class PPRRetrieval(TypedDict):
+    damping: float
+    ranked_entities: int
+    projection_seconds: float
+    pagerank_seconds: float
+
+
 class SearchDetails(TypedDict, total=False):
     subgraph: Subgraph
     retrieval: Retrieval
     global_retrieval: GlobalRetrieval
+    drift_retrieval: DriftRetrieval
+    ppr_retrieval: PPRRetrieval
+    hybrid_modes: list[str]
     routed_mode: RoutedMode
     routing: Routing
     fallback: Literal["standard"]
