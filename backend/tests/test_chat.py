@@ -16,13 +16,49 @@ from langchain_openai import ChatOpenAI
 from pydantic import ValidationError
 from qdrant_client import QdrantClient, models
 
-from app import chat, main, rag, evaluation
+from app import chat, main, rag, evaluation, local_graph
 
 VENDOR = Document(page_content="ClearID provides verification services for Project Bridge.", metadata={"source": "vendors/clearid.md", "chunk": 0})
 PROJECT = Document(page_content="Project Bridge is led by Tamás Fekete.", metadata={"source": "projects/bridge.md", "chunk": 0})
 PLAN = {"steps": [{"question": "Which project uses ClearID?", "uses_previous": False}, {"question": "Who leads {previous_answer}?", "uses_previous": True}]}
 PROJECT_FACT = {"value": "Project Bridge", "reference": "vendors/clearid.md#0", "quote": VENDOR.page_content}
 LEADER_FACT = {"value": "Tamás Fekete", "reference": "projects/bridge.md#0", "quote": PROJECT.page_content}
+
+
+class VectorStoreTests(unittest.TestCase):
+    def test_empty_search_counts_only_an_executed_query(self):
+        retriever = Mock()
+        retriever.invoke.return_value = []
+        with patch.object(rag, "client"), patch.object(rag, "make_retriever", side_effect=[None, retriever]), patch.object(rag, "answer_chain") as generate:
+            missing_file = rag.answer("Who leads Atlas?", 4, filename="missing.txt")
+            empty_search = rag.answer("Who leads Atlas?", 4)
+        self.assertEqual(missing_file["calls"], {"llm": 0, "vector_searches": 0, "graph_queries": 0})
+        self.assertEqual(empty_search["calls"], {"llm": 0, "vector_searches": 1, "graph_queries": 0})
+        self.assertEqual(empty_search["answer"], rag.MISSING_EVIDENCE)
+        self.assertEqual(empty_search["sources"], [])
+        generate.assert_not_called()
+
+    def test_collection_shape_check_does_not_embed_probe_text(self):
+        for options, valid in (
+            (models.VectorParams(size=1536, distance=models.Distance.COSINE), True),
+            (models.VectorParams(size=2, distance=models.Distance.COSINE), False),
+            (models.VectorParams(size=1536, distance=models.Distance.DOT), False),
+            ({"named": models.VectorParams(size=1536, distance=models.Distance.COSINE)}, False),
+        ):
+            with self.subTest(options=options):
+                db = QdrantClient(":memory:")
+                self.addCleanup(db.close)
+                db.create_collection(rag.COLLECTION, vectors_config=options)
+                embeddings = Mock(spec=Embeddings)
+                with patch.object(rag, "embeddings", return_value=embeddings) as create:
+                    if valid:
+                        self.assertIs(rag.store(db).embeddings, embeddings)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "1536-dimensional cosine"):
+                            rag.store(db)
+                        create.assert_not_called()
+                embeddings.embed_documents.assert_not_called()
+                embeddings.embed_query.assert_not_called()
 
 
 class StreamingTests(unittest.IsolatedAsyncioTestCase):
@@ -33,6 +69,9 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         self.retriever = Mock(ainvoke=AsyncMock(return_value=[VENDOR]))
         self.stack.enter_context(patch.object(chat, "client", return_value=self.db))
         self.make_retriever = self.stack.enter_context(patch.object(chat, "make_retriever", return_value=self.retriever))
+        self.stack.enter_context(patch.object(rag, "client", return_value=self.db))
+        self.stack.enter_context(patch.object(rag, "make_retriever", self.make_retriever))
+        self.retriever.invoke.return_value = [VENDOR]
         self.closed = False
         async def tokens(inputs):
             try:
@@ -65,8 +104,8 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([event["type"] for event in events], ["sources", "token", "token", "done"])
         self.assertEqual(events[0]["sources"][0]["reference"], "vendors/clearid.md#0")
         self.assertEqual(events[1]["text"] + events[2]["text"], "Tamás Fekete [Source: projects/bridge.md#0]")
-        self.make_retriever.assert_called_once_with(self.db, 4)
-        self.retriever.ainvoke.assert_awaited_once_with("Who leads the ClearID project?")
+        self.make_retriever.assert_called_once_with(self.db, 4, False, filename=None)
+        self.retriever.invoke.assert_called_once_with("Who leads the ClearID project?")
         multi.assert_not_called()
         self.assertTrue(self.closed)
         self.db.close.assert_called_once()
@@ -235,7 +274,7 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
         self.answer_chain.assert_not_called()
 
     async def test_empty_retrieval_does_not_generate_an_answer(self):
-        self.retriever.ainvoke.return_value = []
+        self.retriever.invoke.return_value = []
         events = await self.collect()
         self.assertEqual(events[0]["sources"], [])
         self.assertEqual(events[1]["text"], chat.MISSING_EVIDENCE)
@@ -270,6 +309,96 @@ class StreamingTests(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertTrue(self.closed)
         self.db.close.assert_called_once()
+
+
+class LocalFallbackTests(unittest.IsolatedAsyncioTestCase):
+    def local(self, context):
+        return local_graph.LocalContext(context, rag.source_citations([PROJECT]), {"nodes": [], "edges": []},
+                                        {}, {"llm": 0, "vector_searches": 8, "graph_queries": 3})
+
+    def test_seed_evaluation_charges_both_paths_and_preserves_only_final_evidence(self):
+        missing = rag.MISSING_EVIDENCE
+        vector = {"answer": "Vector answer", "sources": rag.source_citations([VENDOR]), "top_k": 4,
+                  "status": "complete", "calls": {"llm": 1, "vector_searches": 1, "graph_queries": 0}}
+        for context, model_text, falls_back in (("", None, True), ("facts", missing, True), ("facts", "Atlas", False)):
+            with (self.subTest(context=context, model_text=model_text),
+                  patch.object(local_graph, "answer_chain") as generate,
+                  patch.object(chat, "standard_answer", return_value=vector) as standard):
+                generate.return_value.invoke.return_value = model_text
+                pure = local_graph.answer_local_context("Which vendor?", 4, self.local(context))
+                result = chat.with_local_fallback("Which vendor?", 4, pure)
+                self.assertEqual(pure["calls"]["llm"], int(bool(context)))
+                if falls_back:
+                    standard.assert_called_once_with("Which vendor?", 4, seed_only=True)
+                    self.assertEqual(result["fallback"], "standard")
+                    self.assertEqual(result["sources"], vector["sources"])
+                    self.assertNotIn("subgraph", result)
+                    self.assertEqual(result["calls"], {"llm": int(bool(context)) + 1, "vector_searches": 9, "graph_queries": 3})
+                else:
+                    standard.assert_not_called()
+                    self.assertIs(result, pure)
+                    self.assertEqual(result["answer"], "Atlas")
+
+    def test_evaluation_records_usage_from_graph_generation_and_vector_fallback(self):
+        replies = iter([rag.MISSING_EVIDENCE, "ClearID supplies verification services."])
+        def complete(request):
+            return httpx.Response(200, json={
+                "id": "offline", "object": "chat.completion", "created": 1, "model": "gpt-6-luna",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": next(replies)}}],
+                "usage": {"prompt_tokens": 15, "completion_tokens": 5, "total_tokens": 20},
+            })
+        question = {"id": "fixture", "type": "local", "question": "What does ClearID supply?",
+                    "expected_answer": "Verification services", "required_sources": ["vendors/clearid.md"]}
+        with httpx.Client(transport=httpx.MockTransport(complete)) as transport:
+            model = ChatOpenAI(model="gpt-6-luna", api_key="offline-test-key", base_url="https://offline.invalid/v1",
+                               max_retries=0, use_responses_api=False, http_client=transport)
+            with (patch.object(local_graph, "retrieve_local", return_value=self.local("Project Atlas exists.")),
+                  patch.object(rag, "search_chunks", return_value=[VENDOR]) as search,
+                  patch.object(rag, "chat_model", return_value=model)):
+                row = evaluation.evaluate_question(question, chat.with_local_fallback, "local-graph")
+        search.assert_called_once_with(question["question"], 4, seed_only=True, filename=None)
+        self.assertEqual(row["fallback"], "standard")
+        self.assertEqual(row["token_usage"], {"input_tokens": 30, "output_tokens": 10, "total_tokens": 40})
+        self.assertEqual(row["calls"], {"llm": 2, "vector_searches": 9, "graph_queries": 3})
+        self.assertEqual(row["source_coverage"], 1)
+
+    async def test_split_abstention_streams_only_final_standard_sources_and_answer(self):
+        async def local_tokens(inputs):
+            yield "  " + rag.MISSING_EVIDENCE[:8]
+            yield rag.MISSING_EVIDENCE[8:] + "\n"
+        async def vector_tokens(inputs):
+            self.assertIn(VENDOR.page_content, inputs["context"])
+            yield "Vector answer"
+        decision = ("local-graph", {"seconds": 0.1, "calls": 1})
+        with (patch.object(chat, "route", return_value=decision),
+              patch.object(chat, "retrieve_local", return_value=self.local("facts")),
+              patch.object(chat, "search_chunks", return_value=[VENDOR]) as search,
+              patch.object(chat, "answer_chain", side_effect=[Mock(astream=local_tokens), Mock(astream=vector_tokens)])):
+            events = [event async for event in chat.stream_answer("Which vendor?", 4, "auto")]
+        self.assertEqual(events, [
+            {"type": "sources", "top_k": 4, "sources": rag.source_citations([VENDOR]), "routed_mode": "local-graph",
+             "routing": decision[1], "fallback": "standard"},
+            {"type": "token", "text": "Vector answer"}, {"type": "done"},
+        ])
+        search.assert_called_once_with("Which vendor?", 4, filename=None)
+
+    async def test_technical_failures_do_not_trigger_fallback(self):
+        async def invalid(inputs):
+            yield " "
+        with patch.object(chat, "search_chunks") as standard:
+            with (patch.object(chat, "retrieve_local", side_effect=ConnectionError("offline")),
+                  self.assertRaises(ConnectionError)):
+                await anext(chat.stream_answer("Which vendor?", 4, "local-graph"))
+            with (patch.object(chat, "retrieve_local", return_value=self.local("facts")),
+                  patch.object(chat, "answer_chain", return_value=Mock(astream=invalid)),
+                  self.assertRaisesRegex(ValueError, "empty response")):
+                await anext(chat.stream_answer("Which vendor?", 4, "local-graph"))
+            missing_index = self.local("")
+            missing_index.calls["graph_queries"] = 0
+            with patch.object(chat, "retrieve_local", return_value=missing_index):
+                self.assertEqual((await anext(chat.stream_answer("Which vendor?", 4, "local-graph")))["type"], "error")
+            standard.assert_not_called()
 
 
 class StreamApiTests(unittest.IsolatedAsyncioTestCase):
@@ -323,24 +452,30 @@ class StreamApiTests(unittest.IsolatedAsyncioTestCase):
             yield {"type": "token", "text": "Answer"}
             yield {"type": "done"}
         with TestClient(main.app) as client, patch.object(main, "stream_answer", side_effect=events) as stream:
-            for mode in ("standard", "multi-step"):
-                response = client.post("/api/chat/stream", json={"question": "ClearID project?", "mode": mode})
+            for mode, filename in (("standard", "Notes.txt"), ("multi-step", "Notes.txt"), ("local-graph", None)):
+                response = client.post("/api/chat/stream", json={"question": "ClearID project?", "mode": mode, "filename": filename})
                 self.assertEqual(response.status_code, 200)
                 messages = []
                 for frame in response.text.strip().split("\n\n"):
                     messages.append(json.loads(frame.removeprefix("data: ")))
                 self.assertEqual([message["type"] for message in messages], ["sources", "token", "done"])
-                stream.assert_called_with("ClearID project?", 4, mode, filename=None)
-            self.assertEqual(client.post("/api/chat/stream", json={"question": "ClearID project?", "mode": "agent"}).status_code, 422)
-            self.assertEqual(stream.call_count, 2)
+                stream.assert_called_with("ClearID project?", 4, mode, filename=filename)
+            for mode in ("graph", "agent"):
+                self.assertEqual(client.post("/api/chat/stream", json={"question": "ClearID project?", "mode": mode}).status_code, 422)
+            scoped_local = client.post("/api/chat/stream", json={
+                "question": "ClearID project?", "mode": "local-graph", "filename": "Notes.txt",
+            })
+            self.assertEqual(scoped_local.status_code, 422)
+            self.assertIn("Filename filtering is available in Vector RAG.", scoped_local.text)
+            self.assertEqual(stream.call_count, 3)
 
     async def test_non_streaming_chat_and_evaluation_remain_standard_and_seed_scoped(self):
         answer = {"answer": "Answer", "sources": [], "top_k": 4}
         questions_path = Path(__file__).resolve().parents[2] / "evaluation" / "questions.json"
         with TestClient(main.app) as client, patch.object(evaluation, "answer", return_value=answer) as respond, patch.object(main, "answer", respond), patch.object(main, "stream_answer") as stream, patch.object(main, "Path", return_value=questions_path), patch.object(evaluation, "corpus_status", return_value={"seed_ready": True}):
-            response = client.post("/api/chat", json={"question": "ClearID project?", "mode": "multi-step"})
+            response = client.post("/api/chat", json={"question": "ClearID project?", "mode": "multi-step", "filename": "Notes.txt"})
             self.assertEqual(response.json(), answer)
-            respond.assert_called_once_with("ClearID project?", 4)
+            respond.assert_called_once_with("ClearID project?", 4, filename="Notes.txt")
             respond.reset_mock()
             evaluated = client.post("/api/evaluate", json={"mode": "multi-step", "top_k": 12}).json()
             self.assertEqual(evaluated["summary"]["successful"], 12)
@@ -364,6 +499,11 @@ class StreamRetrievalTests(unittest.IsolatedAsyncioTestCase):
         embeddings.embed_documents.side_effect = embed
         embeddings.embed_query.return_value = [1.0] + [0.0] * 1535
         upload = Document(page_content=VENDOR.page_content, metadata={"source": "uploads/notes.txt", "chunk": 0, "kind": "upload"})
+        other_version = Document(page_content="ClearID vendor notes.", metadata={
+            "source": "uploads/other-id/Notes.txt", "filename": "Notes.txt", "chunk": 0, "kind": "upload"})
+        distractor = Document(page_content=VENDOR.page_content, metadata={
+            "source": "uploads/distinct-id/field-notes.txt", "filename": "field-notes.txt", "chunk": 0, "kind": "upload"})
+        same_name_seed = Document(page_content=PROJECT.page_content, metadata={"source": "fixtures/Notes.txt", "chunk": 0, "kind": "seed"})
         seed = Document(page_content=PROJECT.page_content, metadata={"source": "projects/bridge.md", "chunk": 0, "kind": "seed"})
         model = Mock()
         def structured(schema, **kwargs):
@@ -377,7 +517,7 @@ class StreamRetrievalTests(unittest.IsolatedAsyncioTestCase):
             stack.enter_context(patch.object(rag, "client", return_value=db))
             stack.enter_context(patch.object(rag, "OpenAIEmbeddings", return_value=embeddings))
             stack.enter_context(patch.object(rag, "ChatOpenAI", return_value=RunnableLambda(lambda inputs: "Answer")))
-            stack.enter_context(patch.object(chat, "chat_model", return_value=model))
+            factory = stack.enter_context(patch.object(chat, "chat_model", return_value=model))
             db.create_collection(rag.COLLECTION, vectors_config=models.VectorParams(size=1536, distance=models.Distance.COSINE))
             rag.store(db).add_documents([upload, seed])
             for mode in ("standard", "multi-step"):
@@ -388,10 +528,39 @@ class StreamRetrievalTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("uploads/notes.txt", [source["source"] for source in first["sources"]])
             baseline = rag.answer("ClearID project?", 4, seed_only=True)
             self.assertEqual([source["source"] for source in baseline["sources"]], ["projects/bridge.md"])
-            result = await chat.multi_step_answer("ClearID project?", 4, seed_only=True)
+            graph_gap = {"status": "missing", "calls": {"llm": 0, "graph_queries": 2, "vector_searches": 8}}
+            fallback = chat.with_local_fallback("ClearID project?", 4, graph_gap)
+            self.assertEqual(fallback["sources"], baseline["sources"])
+            self.assertEqual(fallback["calls"], {"llm": 1, "graph_queries": 2, "vector_searches": 9})
+            result = await chat.multi_step_answer("ClearID project?", 4)
             self.assertEqual([source["source"] for source in result["sources"]], ["projects/bridge.md"])
             self.assertEqual(result["status"], "insufficient")
             self.assertEqual(result["calls"], {"llm": 3, "vector_searches": 1, "graph_queries": 0})
+
+            rag.store(db).add_documents([other_version, distractor, same_name_seed])
+            expected = {"uploads/notes.txt", "uploads/other-id/Notes.txt"}
+            for mode in ("standard", "multi-step"):
+                events = [event async for event in chat.stream_answer("ClearID project?", 4, mode, filename="NOTES.TXT")]
+                self.assertEqual({source["source"] for source in events[0]["sources"]}, expected)
+                self.assertEqual(events[1]["text"], "Answer")
+            result = rag.answer("ClearID project?", 4, filename="NOTES.TXT")
+            self.assertEqual({source["source"] for source in result["sources"]}, expected)
+
+            factory.reset_mock()
+            embeddings.embed_query.reset_mock()
+            for mode in ("standard", "multi-step"):
+                events = [event async for event in chat.stream_answer("ClearID project?", 4, mode, filename="missing.txt")]
+                self.assertEqual(events, [
+                    {"type": "sources", "sources": [], "top_k": 4},
+                    {"type": "token", "text": chat.MISSING_EVIDENCE},
+                    {"type": "done"},
+                ])
+            result = rag.answer("ClearID project?", 4, filename="missing.txt")
+            self.assertEqual(result["calls"], {"llm": 0, "vector_searches": 0, "graph_queries": 0})
+            factory.assert_not_called()
+            embeddings.embed_query.assert_not_called()
+            scoped_baseline = rag.answer("ClearID project?", 4, seed_only=True, filename="NOTES.TXT")
+            self.assertEqual({source["source"] for source in scoped_baseline["sources"]}, {"projects/bridge.md", "fixtures/Notes.txt"})
 
 
 class EvidenceTests(unittest.TestCase):

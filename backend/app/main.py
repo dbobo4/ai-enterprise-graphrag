@@ -2,17 +2,18 @@ import json
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.chat import stream_answer
+from app.communities import build_community_index, community_config_key
 from app.config import validate_startup
-from app.contracts import Answer, ErrorEvent, SearchMode
+from app.contracts import Answer, SearchMode
 from app.evaluation import EvaluationConflict, EvaluationRun, EvaluationUnavailable, Question, evaluate_corpus, load_questions
-from app.graph import graph_status
+from app.graph_store import CommunityIndexUnavailable, community_index_status
 from app.local_graph import local_status
 from app.rag import answer, corpus_status, index_seed
 from app.uploads import MAX_UPLOAD_BYTES, UploadError, UploadExtractionError, UploadResult, upload_document
@@ -30,15 +31,21 @@ app = FastAPI(title="Enterprise GraphRAG API", version="0.2.0", lifespan=lifespa
 class ChatRequest(BaseModel):
     question: str = Field(min_length=3, max_length=500)
     top_k: int = Field(default=4, ge=1, le=12)
+    filename: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class StreamChatRequest(ChatRequest):
     mode: SearchMode = "standard"
-    filename: str | None = Field(default=None, min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def check_filename_scope(self):
+        if self.mode in ("local-graph", "global-graph", "auto") and self.filename and self.filename.strip():
+            raise ValueError("Filename filtering is available in Vector RAG.")
+        return self
 
 
 class EvaluationRequest(BaseModel):
-    system: Literal["vector", "standard", "multi-step", "graph", "local-graph"] = "standard"
+    system: SearchMode = "standard"
 
 
 @app.get("/api/health")
@@ -54,20 +61,30 @@ def corpus() -> dict:
         raise HTTPException(status_code=503, detail="Qdrant is unavailable.") from exc
 
 
-@app.get("/api/graph")
-def graph() -> dict:
-    try:
-        return graph_status()
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail="Graph search is unavailable.") from exc
-
-
 @app.get("/api/local-graph")
 def local_graph() -> dict:
     try:
         return local_status()
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Local graph search is unavailable.") from exc
+
+
+@app.get("/api/communities")
+def communities(document_id: Annotated[str | None, Query(pattern=r"^[0-9a-f]{64}$")] = None) -> dict:
+    try:
+        return community_index_status(community_config_key(), document_id=document_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Community index status is unavailable.") from exc
+
+
+@app.post("/api/ingest/communities")
+def ingest_communities(document_id: Annotated[str | None, Query(pattern=r"^[0-9a-f]{64}$")] = None) -> dict:
+    try:
+        return build_community_index(document_id=document_id)
+    except CommunityIndexUnavailable as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="Community indexing failed. Check the graph and model settings.") from exc
 
 
 @app.get("/api/questions")
@@ -78,16 +95,12 @@ def questions() -> list[Question]:
         raise HTTPException(status_code=503, detail="Test questions are unavailable.") from exc
 
 
-def evaluation_input(request: EvaluationRequest | None = None) -> tuple[list[Question], SearchMode]:
-    system = request.system if request else "standard"
-    return questions(), "standard" if system == "vector" else system
-
-
 @app.post("/api/evaluate")
-async def evaluate(inputs: Annotated[tuple[list[Question], SearchMode], Depends(evaluation_input)]) -> EvaluationRun:
-    test_questions, system = inputs
+def evaluate(request: EvaluationRequest | None = None) -> EvaluationRun:
+    test_questions = questions()
+    system = request.system if request else "standard"
     try:
-        return await evaluate_corpus(test_questions, system)
+        return evaluate_corpus(test_questions, system)
     except EvaluationUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except EvaluationConflict as exc:
@@ -98,21 +111,15 @@ async def evaluate(inputs: Annotated[tuple[list[Question], SearchMode], Depends(
 def ingest_upload(file: Annotated[UploadFile, File()], extract_graph: Annotated[bool, Form()] = False) -> UploadResult:
     try:
         content = file.file.read(MAX_UPLOAD_BYTES + 1)
-        if len(content) > MAX_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="The document exceeds the 10 MB limit.")
-        if extract_graph:
-            return upload_document(file.filename or "", content, extract_graph=True)
-        return upload_document(file.filename or "", content)
+        if len(content) <= MAX_UPLOAD_BYTES:
+            return upload_document(file.filename or "", content, extract_graph=extract_graph)
     except UploadError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except UploadExtractionError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    except HTTPException:
-        raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail="The document could not be added to both search systems. Retry the same file.") from exc
-    finally:
-        file.file.close()
+    raise HTTPException(status_code=413, detail="The document exceeds the 10 MB limit.")
 
 
 @app.post("/api/ingest/seed")
@@ -128,7 +135,7 @@ def ingest_seed() -> dict:
 @app.post("/api/chat", response_model=None)
 def chat(request: ChatRequest) -> Answer:
     try:
-        return answer(request.question, request.top_k)
+        return answer(request.question, request.top_k, filename=request.filename)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -141,14 +148,13 @@ async def chat_stream(request: StreamChatRequest, connection: Request) -> Stream
         try:
             if await connection.is_disconnected():
                 return
-            stream = stream_answer(request.question, request.top_k, request.mode, filename=request.filename)
-            async with aclosing(stream):
+            async with aclosing(stream_answer(request.question, request.top_k, request.mode, filename=request.filename)) as stream:
                 async for event in stream:
                     if await connection.is_disconnected():
                         return
                     yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
         except Exception:
-            error: ErrorEvent = {"type": "error", "message": "The answer could not be completed. Please try again."}
+            error = {"type": "error", "message": "The answer could not be completed. Please try again."}
             yield "data: " + json.dumps(error) + "\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})

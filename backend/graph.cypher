@@ -1,5 +1,6 @@
-// Run these eight reads individually in Neo4j Browser or cypher-shell after loading the HelioWorks seed.
-// Load it with: docker compose exec backend python -m app.graph_seed
+// Historical exercises from the reviewed HelioWorks graph.
+// Queries 1–4 also inspect built-in chunks published by automatic extraction.
+// Queries 5–8 use the original reviewed business data and require a graph that still contains it.
 
 // 1. Document and chunk counts, including an empty graph.
 OPTIONAL MATCH (d:Document {dataset: 'helioworks-seed-v1'})
@@ -50,7 +51,8 @@ RETURN a.id AS start, labels(a) AS start_labels, type(r) AS relationship, b.id A
 MATCH (i:Incident {id: 'incident:atlas', dataset: 'helioworks-seed-v1'})-[a:AFFECTS]->(p:Project)<-[b:SUPPLIES]-(v:Vendor)
 UNWIND [a, b] AS proof
 UNWIND range(0, size(proof.chunk_ids) - 1) AS idx
-MATCH (d:Document {dataset: 'helioworks-seed-v1', source: proof.evidence_sources[idx]})-[:CONTAINS]->(c:Chunk {id: proof.chunk_ids[idx]})
+MATCH (d:Document|HistoricalDocument {dataset: 'helioworks-seed-v1', source: proof.evidence_sources[idx]})
+      -[:CONTAINS]->(c:Chunk|HistoricalChunk {dataset: 'helioworks-seed-v1', id: proof.chunk_ids[idx]})
 WHERE c.text CONTAINS proof.quotes[idx]
-RETURN i.date AS incident_date, p.name AS project, v.name AS vendor, d.source AS source,
+RETURN DISTINCT i.date AS incident_date, p.name AS project, v.name AS vendor, d.source AS source,
        c.chunk AS chunk, c.text AS evidence ORDER BY source, chunk LIMIT 64;

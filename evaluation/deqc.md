@@ -283,3 +283,7 @@ The two audits support DEQC as a way to prioritize review within the measured bu
 Evidence alignment recovered original quotes. Claim validation still accepted unsupported statements, so DEQC remains outside the application. The article preserves the method, figures and measured results. Exact replay would require the original model traces, case rosters and audit files, which are no longer retained.
 
 A future source-first approach could extract explicit, schema-valid facts directly from the source and compare them deterministically with the original extraction. Only new or changed claims would go to semantic validation. This remains an untested hypothesis.
+
+## Future research considerations
+
+A corpus-wide reference can give a correct extraction from a rare document type high review priority simply because its distribution differs from the corpus average. A future study could compare document-level and document-type references where enough observations are available to estimate them reliably. A separate mathematical question is how the discrepancy statistic relates to Poisson deviance under explicit assumptions and normalization.

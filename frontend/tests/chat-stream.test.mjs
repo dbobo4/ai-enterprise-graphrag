@@ -12,21 +12,41 @@ test("search selection sends the correct backend mode and keeps streaming source
     calls.push({ path, options });
     return response([frames([sources, { type: "token", text: "Answer" }, done])]);
   });
-  for (const [system, mode, expected] of [["vector", "standard", "standard"], ["vector", "multi-step", "multi-step"], ["graph", "multi-step", "graph"], ["local-graph", "multi-step", "local-graph"]]) {
+  for (const mode of ["standard", "multi-step", "local-graph", "global-graph", "auto"]) {
     const signal = new AbortController().signal;
     const received = [];
-    await readChatStream(await requestChat("Who leads Bridge?", system, mode, signal), event => received.push(event), signal);
+    await readChatStream(await requestChat("Who leads Bridge?", mode, signal), event => received.push(event), signal);
     const { path, options } = calls.at(-1);
     assert.equal(path, "/api/chat/stream");
     assert.equal(options.signal, signal);
-    assert.deepEqual(JSON.parse(options.body), { question: "Who leads Bridge?", top_k: 4, mode: expected });
+    assert.deepEqual(JSON.parse(options.body), { question: "Who leads Bridge?", top_k: 4, mode });
     assert.deepEqual(received[0], sources);
     assert.deepEqual(received.at(-1), done);
   }
-  await requestChat("What was approved?", "graph", "standard", new AbortController().signal, "minutes.md");
-  assert.deepEqual(JSON.parse(calls.at(-1).options.body), { question: "What was approved?", top_k: 4, mode: "graph", filename: "minutes.md" });
-  await requestChat("What was approved?", "local-graph", "standard", new AbortController().signal, "minutes.md");
-  assert.deepEqual(JSON.parse(calls.at(-1).options.body), { question: "What was approved?", top_k: 4, mode: "local-graph" });
+  for (const mode of ["standard", "multi-step"]) {
+    await requestChat("What was approved?", mode, new AbortController().signal, "  minutes.md  ");
+    assert.deepEqual(JSON.parse(calls.at(-1).options.body), { question: "What was approved?", top_k: 4, mode, filename: "minutes.md" });
+  }
+  await requestChat("What was approved?", "standard", new AbortController().signal, " ");
+  assert.deepEqual(JSON.parse(calls.at(-1).options.body), { question: "What was approved?", top_k: 4, mode: "standard" });
+  for (const mode of ["local-graph", "global-graph", "auto"]) {
+    await requestChat("What was approved?", mode, new AbortController().signal, "minutes.md");
+    assert.deepEqual(JSON.parse(calls.at(-1).options.body), { question: "What was approved?", top_k: 4, mode });
+  }
+});
+
+test("Auto sources preserve the selected mode and Global metrics", async () => {
+  const routed = { ...sources, routed_mode: "global-graph",
+    routing: { seconds: 0.3, calls: 1, usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 } },
+    global_retrieval: { reports_available: 9, reports_selected: 4, positive_answers: 2, used_answers: 1, context_tokens: 100 } };
+  const events = [routed, { type: "token", text: "Summarized evidence" }, done];
+  const received = [];
+  const signal = new AbortController().signal;
+  await readChatStream(response([frames(events)]), event => received.push(event), signal);
+  assert.deepEqual(received, events);
+  const unavailable = { type: "error", message: "Global Graph RAG requires a current community index." };
+  await assert.rejects(readChatStream(response([frames([routed, unavailable])]), event => received.push(event), signal), /community index/);
+  assert.equal(received.at(-2).routed_mode, "global-graph");
 });
 
 test("stream preserves only the supplied subgraph and rejects a link with a missing endpoint", async () => {
@@ -41,6 +61,16 @@ test("stream preserves only the supplied subgraph and rejects a link with a miss
   assert.deepEqual(received, events);
   const invalid = { ...sources, subgraph: { ...subgraph, nodes: subgraph.nodes.slice(0, 1) } };
   await assert.rejects(readChatStream(response([frames([invalid, done])]), () => {}, signal), /Invalid chat subgraph edge/);
+});
+
+test("Local fallback preserves the Auto route and rejects a discarded subgraph", async () => {
+  const event = { ...sources, routed_mode: "local-graph", fallback: "standard" };
+  const received = [];
+  const signal = new AbortController().signal;
+  await readChatStream(response([frames([event, done])]), item => received.push(item), signal);
+  assert.deepEqual(received, [event, done]);
+  const invalid = { ...event, subgraph: { nodes: [], edges: [] } };
+  await assert.rejects(readChatStream(response([frames([invalid, done])]), () => {}, signal), /Invalid chat fallback/);
 });
 
 function frames(events, newline = "\n") {
@@ -75,9 +105,13 @@ test("split UTF-8 characters and SSE frames preserve source order and assemble p
 });
 
 test("CRLF boundaries and multiple events in one chunk are read correctly", async () => {
-  const received = [];
-  await readChatStream(response([frames([sources, done], "\r\n")]), event => received.push(event), new AbortController().signal);
-  assert.deepEqual(received, [sources, done]);
+  const events = [sources, done];
+  const encoded = frames(events, "\r\n");
+  for (const chunks of [[encoded], Array.from(encoded, byte => Uint8Array.of(byte))]) {
+    const received = [];
+    await readChatStream(response(chunks), event => received.push(event), new AbortController().signal);
+    assert.deepEqual(received, events);
+  }
 });
 
 test("server errors preserve the partial answer and do not become successful completion", async () => {
@@ -120,7 +154,13 @@ test("abort prevents additional buffered tokens from being displayed", async () 
 test("HTTP failures and malformed stream frames are rejected", async () => {
   await assert.rejects(readChatStream(new Response("Unavailable", { status: 503 }), () => {}, new AbortController().signal));
   await assert.rejects(readChatStream(response([new TextEncoder().encode("data: broken\n\n")]), () => {}, new AbortController().signal));
-  for (const invalid of [{ type: "token" }, { type: "unknown" }, { type: "sources", top_k: 4, sources: [null] }]) {
+  const invalidEvents = [
+    { type: "token" }, { type: "unknown" }, { ...sources, top_k: "4" }, { ...sources, sources: [null] },
+    { ...sources, sources: [{ ...source, chunk: 0.5 }] }, { ...sources, retrieval: {} },
+    { ...sources, routed_mode: "auto" }, { ...sources, routing: { calls: 1, seconds: -1 } },
+    { ...sources, global_retrieval: { reports_selected: 2 } },
+  ];
+  for (const invalid of invalidEvents) {
     await assert.rejects(readChatStream(response([frames([invalid, done])]), () => {}, new AbortController().signal), /Invalid chat/);
   }
 });

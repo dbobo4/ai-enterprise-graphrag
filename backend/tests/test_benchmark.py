@@ -17,7 +17,7 @@ from langchain_core.embeddings import Embeddings
 from langchain_core.runnables import RunnableLambda
 from qdrant_client import QdrantClient
 
-from app import chat, graph, graph_seed, main, rag, evaluation
+from app import chat, main, rag, evaluation
 from app.evaluation import run_evaluation
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -116,8 +116,8 @@ class MultiStepConnectionTests(unittest.TestCase):
         self.assertEqual(evaluated.json()["summary"]["successful"], 12)
         self.assertEqual(shared.await_count, 13)
         self.assertTrue(all(loop is loops[0] for loop in loops))
-        self.assertEqual(make.call_args_list[:-1], [call(db.return_value, 4, True)] * 12)
-        self.assertEqual(make.call_args_list[-1].args, (db.return_value, 4))
+        self.assertEqual(make.call_args_list[:-1], [call(db.return_value, 4, True, filename=None)] * 12)
+        self.assertEqual(make.call_args_list[-1], call(db.return_value, 4, False, filename=None))
         self.assertIn('"type": "done"', stream.text)
         self.assertIn("Offline grounded answer", stream.text)
 
@@ -178,20 +178,19 @@ class MultiStepConnectionTests(unittest.TestCase):
 
 class CorpusTests(unittest.TestCase):
     def setUp(self):
-        seed_dir = patch.object(rag, "SEED_DIR", ROOT / "data/seed")
-        seed_dir.start()
-        self.addCleanup(seed_dir.stop)
+        self.enterContext(patch.object(rag, "SEED_DIR", ROOT / "data/seed"))
 
     def test_real_corpus_has_unique_multichunk_business_documents_without_search_hints(self):
-        documents, ids = rag.seed_chunks()
+        documents = rag.seed_chunks()
         paths = sorted(rag.SEED_DIR.rglob("*.md"))
         self.assertEqual(len(paths), 34)
         self.assertEqual(len(documents), 170)
-        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(len(documents), len(set(rag.chunk_ids(documents))))
         self.assertLess(4 / len(documents), 0.03)
         counts, paragraphs = {}, set()
         for document in documents:
             source = document.metadata["source"]
+            self.assertEqual(document.id, rag.chunk_id(f"seed:{source}", document.metadata["chunk"], document.page_content))
             counts[source] = counts.get(source, 0) + 1
             self.assertTrue(document.page_content.strip())
             self.assertLessEqual(len(document.page_content), 650)
@@ -237,50 +236,6 @@ class CorpusTests(unittest.TestCase):
                 self.assertIn(fact.casefold(), context, (question["id"], fact))
         self.assertEqual(categories, {"local": 4, "multi-hop": 4, "global": 4})
 
-    def test_entity_and_relationship_quotes_resolve_to_precise_chunks_and_neighbours(self):
-        nodes, edges = graph_seed.seed_graph()
-        owners = {end: nodes[start].attributes["source"] for start, kind, end in edges if kind == "CONTAINS"}
-        entities = [node for node in nodes.values() if node.label in graph_seed.LABELS]
-        self.assertEqual(len(entities), 34)
-        for proof in [node.evidence for node in entities] + list(edges.values()):
-            for source, quote, identity in proof:
-                self.assertEqual(owners[identity], source)
-                self.assertIn(quote, nodes[identity].attributes["text"])
-        next_count = 0
-        for start, kind, end in edges:
-            if kind == "NEXT_CHUNK":
-                self.assertEqual(owners[start], owners[end])
-                self.assertEqual(nodes[start].attributes["chunk"] + 1, nodes[end].attributes["chunk"])
-                next_count += 1
-        self.assertEqual(next_count, len(owners) - 34)
-        assignments = set()
-        for start, kind, end, _, _ in graph_seed.RELATIONSHIPS:
-            if kind == "SUPPLIES":
-                assignments.add((start, end))
-        self.assertIn(("vendor:dataloom", "project:atlas-archive"), assignments)
-        self.assertNotIn(("vendor:dataloom", "project:atlas"), assignments)
-        self.assertIn(("vendor:clearid", "project:bridge"), assignments)
-        self.assertIn(("vendor:clearid-audit", "project:bridge-north"), assignments)
-        self.assertIn(("vendor:safedesk", "project:atlas"), assignments)
-
-    def test_repeated_entities_and_edges_keep_all_original_evidence(self):
-        nodes, edges = graph_seed.seed_graph()
-        person = nodes["person:nora-varga"]
-        employment = edges["person:nora-varga", "WORKS_IN", "department:it"]
-        sources = ["people/roles.md", "emails/atlas-window.md"]
-        self.assertEqual([item.source for item in person.evidence], sources)
-        self.assertEqual([item.source for item in employment], sources)
-        self.assertIn("From: Nóra Varga, IT.", [item.quote for item in employment])
-        self.assertNotIn(person.attributes["description"], [item.quote for item in person.evidence])
-        self.assertEqual(len(nodes), 238)
-        self.assertEqual(len(edges), 377)
-
-    def test_an_inexact_business_quote_fails_seed_build(self):
-        start, kind, end, source, quote = graph_seed.RELATIONSHIPS[0]
-        broken = [(start, kind, end, source, quote.lower())]
-        with patch.object(graph_seed, "RELATIONSHIPS", broken), self.assertRaisesRegex(ValueError, "No exact supporting chunk"):
-            graph_seed.seed_graph()
-
 
 class OfflineEmbeddings(Embeddings):
     def embed_documents(self, texts):
@@ -294,6 +249,12 @@ class OfflineEmbeddings(Embeddings):
 
 
 class SeedSyncTests(unittest.TestCase):
+    def test_sync_refuses_chunks_without_canonical_ids_before_opening_qdrant(self):
+        with patch.object(rag, "client") as client:
+            with self.assertRaisesRegex(ValueError, "requires an ID"):
+                rag.sync_points([Document(page_content="A chunk with no identity.")])
+            client.assert_not_called()
+
     def test_qdrant_resync_adds_updates_and_removes_seed_chunks_but_preserves_uploads(self):
         with ExitStack() as stack:
             db = QdrantClient(":memory:")
@@ -302,7 +263,7 @@ class SeedSyncTests(unittest.TestCase):
             stack.enter_context(patch.object(rag, "client", return_value=db))
             stack.enter_context(patch.object(rag, "SEED_DIR", ROOT / "data/seed"))
             stack.enter_context(patch.object(rag, "OpenAIEmbeddings", return_value=OfflineEmbeddings()))
-            original, original_ids = rag.seed_chunks()
+            original = rag.seed_chunks()
             self.assertGreater(len(original), 100)  # Exercise scroll pagination, not only its first page.
             rag.index_seed()
             self.assertTrue(rag.corpus_status()["seed_ready"])
@@ -311,23 +272,24 @@ class SeedSyncTests(unittest.TestCase):
             rag.store(db).add_documents([upload], ids=[upload_id])
             upload_before = deepcopy(db.retrieve(rag.COLLECTION, [upload_id])[0].payload)
             tracked = Mock(wraps=rag.store(db))
+            delete = stack.enter_context(patch.object(db, "delete", wraps=db.delete))
             with patch.object(rag, "store", return_value=tracked):
                 self.assertTrue(rag.index_seed()["unchanged"])
                 tracked.add_documents.assert_not_called()
-                tracked.delete.assert_not_called()
-            updated, ids = [], []
+                delete.assert_not_called()
+            updated = []
             removed_source = "emails/archive-capacity.md"
-            for index, (document, chunk_id) in enumerate(zip(original, original_ids)):
+            for index, document in enumerate(original):
                 if document.metadata["source"] == removed_source:
                     continue
                 if index == 0:
-                    document = Document(page_content=document.page_content + " Offline change fixture.", metadata=dict(document.metadata))
-                    chunk_id = str(uuid5(NAMESPACE_URL, "offline-updated-chunk"))
+                    document = Document(id=str(uuid5(NAMESPACE_URL, "offline-updated-chunk")),
+                                        page_content=document.page_content + " Offline change fixture.", metadata=dict(document.metadata))
                 updated.append(document)
-                ids.append(chunk_id)
-            updated.append(Document(page_content="A new offline seed fixture.", metadata={"source": "fixture/new.md", "document_id": "new", "chunk": 0, "kind": "seed"}))
-            ids.append(str(uuid5(NAMESPACE_URL, "offline-new-chunk")))
-            with patch.object(rag, "seed_chunks", return_value=(updated, ids)), patch.object(rag, "store", return_value=tracked):
+            updated.append(Document(id=str(uuid5(NAMESPACE_URL, "offline-new-chunk")), page_content="A new offline seed fixture.",
+                                    metadata={"source": "fixture/new.md", "document_id": "new", "chunk": 0, "kind": "seed"}))
+            ids = list(rag.chunk_ids(updated))
+            with patch.object(rag, "seed_chunks", return_value=updated), patch.object(rag, "store", return_value=tracked):
                 result = rag.index_seed()
                 self.assertEqual(result["embedded_now"], 2)
                 self.assertEqual(rag.indexed_ids(db, rag.SEED_FILTER), set(ids))
@@ -335,54 +297,18 @@ class SeedSyncTests(unittest.TestCase):
                 self.assertTrue(rag.index_seed()["unchanged"])
             self.assertFalse(rag.corpus_status()["seed_ready"])
             self.assertEqual(db.retrieve(rag.COLLECTION, [upload_id])[0].payload, upload_before)
-            self.assertNotIn(upload_id, tracked.delete.call_args.kwargs["ids"])
-            self.assertEqual(set(tracked.add_documents.call_args.kwargs["ids"]), set(ids) - set(original_ids))
-
-    def test_neo4j_writer_merges_idempotently_and_prunes_only_obsolete_managed_records(self):
-        # A recording transaction checks MERGE identities and prune parameters; real Cypher stays opt-in.
-        class Transaction:
-            def __init__(self):
-                self.nodes = {"foreign": {"id": "foreign", "dataset": "other"}, "obsolete": {"id": "obsolete", "dataset": graph_seed.DATASET}}
-                self.edges = {("external", "LINK", "foreign"): {"dataset": "other"}, ("obsolete", "LINK", "old"): {"dataset": graph_seed.DATASET}}
-
-            def run(self, query, **parameters):
-                if "MERGE (n:" in query:
-                    for row in parameters["rows"]:
-                        self.nodes[row["id"]] = {**row, "dataset": parameters["dataset"]}
-                elif "MERGE (a)-[r:" in query:
-                    for row in parameters["rows"]:
-                        assert row["start"] in self.nodes and row["end"] in self.nodes
-                        kind = query.split("MERGE (a)-[r:")[1].split(" ")[0]
-                        self.edges[row["start"], kind, row["end"]] = {**row["proof"], "dataset": parameters["dataset"]}
-                elif "DELETE" in query:
-                    records = self.edges if "DELETE r" in query else self.nodes
-                    keep = parameters["links"] if "DELETE r" in query else parameters["ids"]
-                    obsolete = []
-                    for key, value in records.items():
-                        if value["dataset"] == parameters["dataset"] and key not in keep:
-                            obsolete.append(key)
-                    for key in obsolete:
-                        del records[key]
-                result = Mock()
-                result.consume.return_value.counters.nodes_created = 0
-                result.consume.return_value.counters.relationships_created = 0
-                return result
-
-        with patch.object(rag, "SEED_DIR", ROOT / "data/seed"):
-            nodes, edges = graph_seed.seed_graph()
-        tx = Transaction()
-        graph_seed.write_seed(tx, nodes, edges)
-        first = deepcopy((tx.nodes, tx.edges))
-        graph_seed.write_seed(tx, nodes, edges)
-        self.assertEqual((tx.nodes, tx.edges), first)
-        self.assertEqual(len(tx.nodes), len(nodes) + 1)
-        self.assertEqual(len(tx.edges), len(edges) + 1)
-        target = next(iter(nodes))
-        tx.nodes[target]["obsolete_property"] = True
-        graph_seed.write_seed(tx, nodes, edges)
-        self.assertNotIn("obsolete_property", tx.nodes[target])
-        self.assertIn("foreign", tx.nodes)
-        self.assertIn(("external", "LINK", "foreign"), tx.edges)
+            self.assertNotIn(upload_id, delete.call_args.kwargs["points_selector"])
+            added = tracked.add_documents.call_args.kwargs["documents"]
+            self.assertEqual(set(rag.chunk_ids(added)), set(ids) - set(rag.chunk_ids(original)))
+            with patch.object(rag, "seed_chunks", return_value=updated[:-1]), patch.object(rag, "embeddings") as embed:
+                result = rag.index_seed()
+                embed.assert_not_called()
+                self.assertFalse(result["unchanged"])
+                self.assertEqual(result["embedded_now"], 0)
+                self.assertEqual(rag.indexed_ids(db, rag.SEED_FILTER), set(ids[:-1]))
+                self.assertTrue(rag.corpus_status()["seed_ready"])
+            self.assertEqual(delete.call_args.kwargs["points_selector"], ids[-1:])
+            self.assertEqual(db.retrieve(rag.COLLECTION, [upload_id])[0].payload, upload_before)
 
 
 class EvaluationModeTests(unittest.TestCase):
@@ -390,15 +316,16 @@ class EvaluationModeTests(unittest.TestCase):
         with TestClient(main.app) as client, ExitStack() as stack:
             stack.enter_context(patch.object(main, "load_questions", return_value=QUESTIONS))
             stack.enter_context(patch.object(evaluation, "corpus_status", return_value={"seed_ready": True}))
-            stack.enter_context(patch.object(evaluation, "graph_status", return_value={"ready": True}))
+            stack.enter_context(patch.object(evaluation, "local_status", return_value={"ready": True}))
+            stack.enter_context(patch.object(evaluation, "current_extraction_snapshot", return_value="graph-offline"))
             stack.enter_context(patch.object(evaluation, "seed_manifest", return_value={"documents": 34, "chunks": 158, "top_k": 4, "fingerprint": "offline"}))
             handlers = {}
-            for name in ("answer", "answer_multi_step", "graph_answer"):
+            for name in ("answer", "answer_multi_step", "with_local_fallback"):
                 handlers[name] = stack.enter_context(patch.object(evaluation, name, return_value={"answer": "Offline answer fixture", "sources": [], "calls": {"llm": 1, "vector_searches": 0, "graph_queries": 0}, "status": "missing"}))
-            for mode, handler in (("standard", "answer"), ("multi-step", "answer_multi_step"), ("graph", "graph_answer")):
+            for mode, handler in (("standard", "answer"), ("multi-step", "answer_multi_step"), ("local-graph", "with_local_fallback")):
                 for response in handlers.values():
                     response.reset_mock()
-                response = client.post("/api/evaluate", json={"system": mode, "top_k": 12, "seed_only": False})
+                response = client.post("/api/evaluate", json={"system": mode, "top_k": 12, "seed_only": False, "filename": "upload.txt"})
                 self.assertEqual(response.status_code, 200, response.text)
                 result = response.json()
                 self.assertEqual(result["system"], mode)
@@ -412,8 +339,8 @@ class EvaluationModeTests(unittest.TestCase):
                     self.assertEqual(invocation.kwargs, {"seed_only": True} if mode == "standard" else {})
 
     def test_evaluation_refuses_unsynchronized_seed_data_before_model_calls(self):
-        with TestClient(main.app) as client, patch.object(main, "load_questions", return_value=QUESTIONS), patch.object(evaluation, "corpus_status", return_value={"seed_ready": False}), patch.object(evaluation, "graph_status", return_value={"ready": False}), patch.object(evaluation, "answer") as standard, patch.object(evaluation, "answer_multi_step") as multi, patch.object(evaluation, "graph_answer") as graphs:
-            for mode in ("standard", "multi-step", "graph"):
+        with TestClient(main.app) as client, patch.object(main, "load_questions", return_value=QUESTIONS), patch.object(evaluation, "corpus_status", return_value={"seed_ready": False}), patch.object(evaluation, "local_status", return_value={"ready": False}), patch.object(evaluation, "answer") as standard, patch.object(evaluation, "answer_multi_step") as multi, patch.object(evaluation, "with_local_fallback") as graphs:
+            for mode in ("standard", "multi-step", "local-graph"):
                 self.assertEqual(client.post("/api/evaluate", json={"system": mode}).status_code, 409)
             standard.assert_not_called()
             multi.assert_not_called()
@@ -449,14 +376,14 @@ class EvaluationModeTests(unittest.TestCase):
 
     def test_missing_evidence_and_errors_remain_distinct_in_metrics(self):
         replies = [
-            {"answer": "Unsupported fixture", "sources": [], "status": "unsupported", "note": "Outside reviewed operations.", "calls": {"llm": 1, "vector_searches": 0, "graph_queries": 0}},
+            {"answer": "Insufficient evidence", "sources": [], "status": "insufficient", "calls": {"llm": 1, "vector_searches": 0, "graph_queries": 0}},
             RuntimeError("private details"),
         ]
         result = run_evaluation(QUESTIONS[:2], Mock(side_effect=replies))
         self.assertEqual(result["summary"]["successful"], 1)
         self.assertEqual(result["summary"]["incomplete"], 1)
         self.assertEqual(result["summary"]["average_source_coverage"], 0)
-        self.assertEqual(result["results"][0]["status"], "unsupported")
+        self.assertEqual(result["results"][0]["status"], "insufficient")
         self.assertEqual(result["results"][1]["status"], "error")
         self.assertIsNone(result["results"][1]["calls"])
         self.assertIsNone(result["results"][1]["source_coverage"])

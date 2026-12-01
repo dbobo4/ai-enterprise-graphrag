@@ -1,10 +1,12 @@
+from collections.abc import Iterable
 from typing import Literal, NotRequired
 
 from typing_extensions import TypedDict
 
 
-SearchMode = Literal["standard", "multi-step", "graph", "local-graph"]
-EvidenceStatus = Literal["complete", "partial", "missing", "insufficient", "unsupported", "error"]
+SearchMode = Literal["standard", "multi-step", "local-graph", "global-graph", "auto"]
+RoutedMode = Literal["standard", "local-graph", "global-graph"]
+EvidenceStatus = Literal["complete", "partial", "missing", "insufficient", "error"]
 
 
 class Source(TypedDict):
@@ -12,6 +14,13 @@ class Source(TypedDict):
     chunk: int
     reference: str
     snippet: str
+
+
+class CommunityReport(TypedDict):
+    id: str
+    title: str
+    summary: str
+    sources: list[Source]
 
 
 class GraphNode(TypedDict):
@@ -32,6 +41,10 @@ class Subgraph(TypedDict):
 
 
 class Retrieval(TypedDict):
+    frontier_sizes: NotRequired[list[int]]
+    neighbor_limited: NotRequired[bool]
+    node_limited: NotRequired[bool]
+    edge_limited: NotRequired[bool]
     anchors: int
     candidate_nodes: int
     candidate_edges: int
@@ -50,12 +63,42 @@ class TokenUsage(TypedDict):
     total_tokens: int
 
 
-class SourcesEvent(TypedDict):
+def total_usage(usage_by_model: Iterable[TokenUsage]) -> TokenUsage:
+    totals: TokenUsage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    for usage in usage_by_model:
+        totals["input_tokens"] += usage["input_tokens"]
+        totals["output_tokens"] += usage["output_tokens"]
+        totals["total_tokens"] += usage["total_tokens"]
+    return totals
+
+
+class Routing(TypedDict):
+    seconds: float
+    calls: int
+    usage: NotRequired[TokenUsage]
+
+
+class GlobalRetrieval(TypedDict):
+    reports_available: int
+    reports_selected: int
+    positive_answers: int
+    used_answers: int
+    context_tokens: int
+
+
+class SearchDetails(TypedDict, total=False):
+    subgraph: Subgraph
+    retrieval: Retrieval
+    global_retrieval: GlobalRetrieval
+    routed_mode: RoutedMode
+    routing: Routing
+    fallback: Literal["standard"]
+
+
+class SourcesEvent(SearchDetails):
     type: Literal["sources"]
     sources: list[Source]
     top_k: int
-    subgraph: NotRequired[Subgraph]
-    retrieval: NotRequired[Retrieval]
 
 
 class TokenEvent(TypedDict):
@@ -81,15 +124,13 @@ class Calls(TypedDict):
     graph_queries: int
 
 
-class Answer(TypedDict):
+class Answer(SearchDetails):
     answer: str
     sources: list[Source]
     top_k: int
     status: EvidenceStatus
     calls: Calls
     note: NotRequired[str | None]
-    subgraph: NotRequired[Subgraph]
-    retrieval: NotRequired[Retrieval]
 
 
 class SeedManifest(TypedDict):

@@ -1,63 +1,77 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { readChatStream, requestChat, type GraphEvidence, type Source, type SearchSystem, type VectorMode } from "./chat-stream";
-import { UsedGraph } from "./graph-evidence";
+import { readChatStream, requestChat, type GraphEvidence, type SearchDetails, type SearchMode, type Source } from "./chat-stream";
+import { evaluationNames, globalSummary, routeDetails, searchModes } from "./evaluation-report";
+import { SourceList, UsedGraph } from "./graph-evidence";
 
-type ChatResult = { answer: string; sources: Source[] } & GraphEvidence;
+type ChatResult = { answer: string | null; sources: Source[] } & GraphEvidence & SearchDetails;
 type CorpusStatus = { documents: number; ready: boolean; seed_ready: boolean };
-type GraphStatus = { ready: boolean; uploads_ready: boolean };
-type UploadResult = { filename: string; unchanged: boolean };
+type UploadResult = { filename: string; document_id: string; unchanged: boolean };
+type CommunityIndex = {
+  ready: boolean; stale: boolean; communities: number; isolated: number; uploads_ready: boolean;
+  levels: { level: number; communities: number; reports: number; min_size: number; max_size: number }[];
+  reports: { id: string; level: number; title: string; summary: string; sources: string[] }[];
+};
 
 export default function Home() {
   const [corpus, setCorpus] = useState<CorpusStatus | null>();
-  const [graph, setGraph] = useState<GraphStatus | null>();
-  const [localGraph, setLocalGraph] = useState<GraphStatus | null>();
-  const [system, setSystem] = useState<SearchSystem>("vector");
-  const [graphFilename, setGraphFilename] = useState("");
+  const [localReady, setLocalReady] = useState<boolean | null>();
+  const [mode, setMode] = useState<SearchMode>("standard");
+  const [filename, setFilename] = useState("");
   const [question, setQuestion] = useState("");
   const [result, setResult] = useState<ChatResult | null>(null);
   const [message, setMessage] = useState("");
-  const [activity, setActivity] = useState<"index" | "ask" | "upload" | null>(null);
+  const [activity, setActivity] = useState<"index" | "reports" | "ask" | "upload" | null>(null);
   const busy = activity !== null;
   const [file, setFile] = useState<File | null>(null);
   const [extractGraph, setExtractGraph] = useState(false);
-  const [uploadMessage, setUploadMessage] = useState("");
-  const [uploadError, setUploadError] = useState(false);
-  const [mode, setMode] = useState<VectorMode>("standard");
+  const [uploadStatus, setUploadStatus] = useState<{ message: string; error?: boolean } | null>(null);
+  const [seedIndex, setSeedIndex] = useState<CommunityIndex | null>();
+  const [communityUpload, setCommunityUpload] = useState<UploadResult & { index?: CommunityIndex | null }>();
+  const [showUploadIndex, setShowUploadIndex] = useState(false);
+  const [communityMessage, setCommunityMessage] = useState("");
   const controller = useRef<AbortController | null>(null);
-  const graphReady = graphFilename.trim() ? graph?.uploads_ready : graph?.ready;
-  const localReady = localGraph?.ready || localGraph?.uploads_ready;
-  const knowledgeBase = system === "vector" ? corpus : system === "graph" ? graph : localGraph;
-  const ready = system === "vector" ? corpus?.ready : system === "graph" ? graphReady : localReady;
-
-  async function refresh() {
-    try {
-      const response = await fetch("/api/corpus");
-      if (!response.ok) throw new Error("Service unavailable");
-      setCorpus(await response.json());
-    } catch { setCorpus(null); }
+  const vectorMode = mode === "standard" || mode === "multi-step";
+  const knowledgeBaseUnavailable = vectorMode ? corpus === null
+    : mode === "local-graph" ? localReady === null : mode === "global-graph" && seedIndex === null;
+  const ready = vectorMode ? corpus?.ready : mode === "local-graph" ? localReady
+    : mode === "global-graph" ? seedIndex?.ready || seedIndex?.uploads_ready : true;
+  const communityIndex = showUploadIndex ? communityUpload?.index : seedIndex;
+  const communityDocument = showUploadIndex ? communityUpload?.document_id : undefined;
+  const route = result ? routeDetails(result) : "";
+  const uploadMessage = uploadStatus?.message ?? (activity === "upload" && file
+    ? `Adding ${file.name}${extractGraph ? " and extracting facts" : ""}…`
+    : "");
+  let chatStatus = message;
+  if (activity === "ask") {
+    if (!result) chatStatus = mode === "auto" ? "Choosing a search mode…" : "Retrieving evidence…";
+    else chatStatus = result.answer === null ? "Writing answer…" : "";
   }
 
-  async function refreshGraph() {
-    try {
-      const response = await fetch("/api/graph");
-      if (!response.ok) throw new Error();
-      setGraph(await response.json());
-    } catch { setGraph(null); }
+  async function refreshStatus(endpoint: "corpus" | "local-graph") {
+    const status = await fetch(`/api/${endpoint}`)
+      .then(response => response.ok ? response.json() : null)
+      .catch(() => null);
+    if (endpoint === "corpus") setCorpus(status);
+    else setLocalReady(status === null ? null : Boolean(status.ready || status.uploads_ready));
   }
 
-  async function refreshLocalGraph() {
-    try {
-      const response = await fetch("/api/local-graph");
-      if (!response.ok) throw new Error();
-      setLocalGraph(await response.json());
-    } catch { setLocalGraph(null); }
+  function communityQuery(documentId?: string) {
+    return documentId ? `?document_id=${encodeURIComponent(documentId)}` : "";
+  }
+
+  async function refreshCommunities(documentId?: string) {
+    const index: CommunityIndex | null = await fetch(`/api/communities${communityQuery(documentId)}`)
+      .then(response => response.ok ? response.json() : null)
+      .catch(() => null);
+    if (documentId) setCommunityUpload(previous => previous?.document_id === documentId ? { ...previous, index } : previous);
+    else setSeedIndex(index);
   }
 
   useEffect(() => {
-    void refresh();
-    void refreshGraph();
+    void refreshStatus("corpus");
+    void refreshCommunities();
     return () => { controller.current?.abort(); };
   }, []);
 
@@ -67,31 +81,55 @@ export default function Home() {
       const response = await fetch("/api/ingest/seed", { method: "POST" });
       if (!response.ok) throw new Error("The request could not be completed.");
       setMessage("Documents are ready.");
-      await refresh();
+      await refreshStatus("corpus");
     } catch (error) { setMessage(String(error)); }
     finally { setActivity(null); }
+  }
+
+  async function buildCommunities() {
+    setActivity("reports"); setCommunityMessage("Building community reports…");
+    try {
+      const response = await fetch(`/api/ingest/communities${communityQuery(communityDocument)}`, { method: "POST" });
+      if (!response.ok) {
+        const error = await response.json().catch(() => null);
+        throw new Error(typeof error?.detail === "string" ? error.detail : "Community reports could not be prepared.");
+      }
+      const index: CommunityIndex = await response.json();
+      if (communityDocument) {
+        setCommunityUpload(previous => previous?.document_id === communityDocument ? { ...previous, index } : previous);
+        setSeedIndex(previous => previous && { ...previous, uploads_ready: index.uploads_ready });
+      } else {
+        setSeedIndex(index);
+      }
+      setCommunityMessage(index.ready ? "Community reports are ready." : "The index changed. Refresh the community reports.");
+    } catch (error) {
+      setCommunityMessage(error instanceof Error ? error.message : "Community reports could not be prepared.");
+      if (communityDocument) await refreshCommunities(communityDocument);
+      await refreshCommunities();
+    } finally {
+      setActivity(null);
+    }
   }
 
   async function ask() {
     if (question.trim().length < 3 || controller.current) return;
     const current = new AbortController();
     controller.current = current;
-    setActivity("ask"); setMessage("Searching documents…"); setResult(null);
+    setActivity("ask"); setMessage(""); setResult(null);
+    let failure = "The answer could not be completed. Please try again.";
     try {
-      const response = await requestChat(question, system, mode, current.signal, graphFilename.trim() || undefined);
+      const response = await requestChat(question, mode, current.signal, filename);
       await readChatStream(response, event => {
         if (event.type === "sources") {
-          setResult({ answer: "", sources: event.sources, subgraph: event.subgraph, retrieval: event.retrieval });
-          setMessage("Writing answer…");
-        }
-        if (event.type === "token") {
-          setResult(previous => previous ? { ...previous, answer: previous.answer + event.text } : previous);
-          setMessage("");
+          setResult({ ...event, answer: null });
+        } else if (event.type === "token") {
+          setResult(previous => previous && { ...previous, answer: (previous.answer ?? "") + event.text });
+        } else if (event.type === "error") {
+          failure = event.message;
         }
       }, current.signal);
-      setMessage("");
     } catch {
-      setMessage(current.signal.aborted ? "Response stopped." : "The answer could not be completed. Please try again.");
+      setMessage(current.signal.aborted ? "Response stopped." : failure);
     } finally {
       controller.current = null;
       setActivity(null);
@@ -100,26 +138,30 @@ export default function Home() {
 
   async function upload() {
     if (!file) return;
-    setActivity("upload"); setUploadError(false);
-    setUploadMessage(extractGraph ? `Adding ${file.name} and extracting facts…` : `Adding ${file.name}…`);
-    let failure = "The document could not be added. Please try again.";
+    setActivity("upload");
+    setUploadStatus(null);
+    const fallback = "The document could not be added. Please try again.";
     try {
       const body = new FormData();
       body.append("file", file);
       if (extractGraph) body.append("extract_graph", "true");
       const response = await fetch("/api/ingest/upload", { method: "POST", body });
       if (!response.ok) {
-        const error = await response.json();
-        if (typeof error.detail === "string") failure = error.detail;
-        throw new Error();
+        const error = await response.json().catch(() => null);
+        const detail = typeof error?.detail === "string" ? error.detail : fallback;
+        setUploadStatus({ message: `${file.name}: ${detail}`, error: true });
+        return;
       }
       const result: UploadResult = await response.json();
+      if (extractGraph) {
+        setCommunityUpload(result);
+        if (showUploadIndex) await refreshCommunities(result.document_id);
+      }
       setExtractGraph(false);
-      setUploadMessage(`${result.filename} ${result.unchanged ? "is already available." : "is ready to search."}`);
-      await Promise.all([refresh(), refreshGraph(), refreshLocalGraph()]);
+      setUploadStatus({ message: `${result.filename} ${result.unchanged ? "is already available." : "is ready to search."}` });
+      await Promise.all([refreshStatus("corpus"), refreshStatus("local-graph"), refreshCommunities()]);
     } catch {
-      setUploadError(true);
-      setUploadMessage(`${file.name}: ${failure}`);
+      setUploadStatus({ message: `${file.name}: ${fallback}`, error: true });
     } finally { setActivity(null); }
   }
 
@@ -127,62 +169,103 @@ export default function Home() {
     <main className="container">
       <h1>Knowledge assistant</h1>
       <p className="muted">Search company documents and your uploads, and explore their sources.</p>
-      {knowledgeBase === null && <p role="status">Knowledge base is unavailable.</p>}
+      {knowledgeBaseUnavailable && <p role="status">Knowledge base is unavailable.</p>}
       <div className="columns">
-        <section className={system === "vector" ? "panel" : "panel graph-chat"}>
+        <section className="panel chat-panel">
           <h2>Chat</h2>
-          <label htmlFor="search-system" className="muted">Search system</label>
-          <select id="search-system" value={system} disabled={busy} onChange={event => {
-            const selected = event.target.value as SearchSystem;
-            setSystem(selected);
-            if (selected === "local-graph") void refreshLocalGraph();
-          }}>
-            <option value="vector">Vector RAG</option><option value="graph">Graph RAG</option><option value="local-graph">Local Graph RAG</option>
-          </select>
-          {system === "vector" && <>
           <label htmlFor="search-mode" className="muted">Search mode</label>
-          <select id="search-mode" value={mode} disabled={busy} onChange={event => setMode(event.target.value as VectorMode)}>
-            <option value="standard">Standard</option><option value="multi-step">Multi-step</option>
+          <select id="search-mode" value={mode} disabled={busy} onChange={event => {
+            const selected = event.target.value as SearchMode;
+            setMode(selected);
+            if (selected === "local-graph") void refreshStatus("local-graph");
+            if (selected === "global-graph") void refreshCommunities();
+          }}>
+            {searchModes.map(mode => <option key={mode} value={mode}>{evaluationNames[mode]}</option>)}
           </select>
-          </>}
-          {system === "graph" && <div className="graph-filename">
-            <label htmlFor="graph-filename" className="muted">Uploaded filename (optional)</label>
-            <input id="graph-filename" type="text" value={graphFilename} maxLength={100} disabled={busy}
-              onChange={event => setGraphFilename(event.target.value)} placeholder="e.g. minutes.pdf" aria-describedby="graph-filename-help" />
-            <small id="graph-filename-help" className="muted">Leave blank to search company facts.</small>
+          {vectorMode && <div className="filename-filter">
+            <label htmlFor="filename" className="muted">Uploaded filename (optional)</label>
+            <input id="filename" type="text" value={filename} maxLength={100} disabled={busy}
+              onChange={event => setFilename(event.target.value)} placeholder="e.g. minutes.pdf" aria-describedby="filename-help" />
+            <small id="filename-help" className="muted">Enter a saved filename to search matching uploads.</small>
           </div>}
           <label htmlFor="question" className="muted">Your question</label>
           <textarea id="question" value={question} onChange={event => setQuestion(event.target.value)} placeholder="Ki vezeti az Atlas projektet?" />
           <button onClick={ask} disabled={busy || !ready || question.trim().length < 3}>Ask</button>
           {activity === "ask" && <button className="stop" onClick={() => controller.current?.abort()}>Stop</button>}
-          {message && <p className="muted" role="status">{message}</p>}
-          {result && <div className="answer"><h2>Answer</h2><p>{result.answer}</p>
+          {chatStatus && <p className="muted" role="status">{chatStatus}</p>}
+          {result && <div className="answer"><h2>Answer</h2>
+            {route && <p className="muted">{route}</p>}
+            <p>{result.answer}</p>
+            {result.global_retrieval && <p className="muted">{globalSummary(result.global_retrieval)}</p>}
             <UsedGraph subgraph={result.subgraph} retrieval={result.retrieval} expanded />
             <h2 className="section-title">Sources</h2>
-            <ul>{result.sources.map(source => <li key={source.reference}><strong>{source.reference}</strong><p className="muted">{source.snippet}</p></li>)}</ul>
+            <SourceList sources={result.sources} />
           </div>}
         </section>
         <section className="panel">
           <h2>Documents</h2>
           {corpus && <p className="muted">{corpus.documents} built-in documents available.</p>}
-          {system === "vector" && corpus?.ready && <p className="muted">Ready to search.</p>}
-          {system === "graph" && graph && <p className="muted">{graphReady ? "Graph search is ready." : "Graph search is not ready."}</p>}
-          {system === "local-graph" && <>
+          {vectorMode && corpus?.ready && <p className="muted">Ready to search.</p>}
+          {mode === "local-graph" && <>
             <p className="muted">{localReady ? "Local Graph RAG is ready." : "Local Graph RAG needs extracted documents."}</p>
-            {!localReady && <button onClick={refreshLocalGraph} disabled={busy}>Refresh graph status</button>}
+            {!localReady && <button onClick={() => refreshStatus("local-graph")} disabled={busy}>Refresh graph status</button>}
           </>}
-          {system === "vector" && corpus && !corpus.seed_ready && <button onClick={indexCorpus} disabled={busy}>Prepare documents</button>}
+          {corpus && !corpus.seed_ready && <button onClick={indexCorpus} disabled={busy}>Prepare documents</button>}
           <h2 className="section-title">Upload a document</h2>
           <p className="muted">TXT, MD, PDF, DOCX, HTML or XLSX · Up to 10 MB</p>
           <label htmlFor="document" className="muted">Choose a document</label>
           <input id="document" type="file" accept=".txt,.md,.pdf,.docx,.html,.xlsx" disabled={busy}
-            onChange={event => { setFile(event.target.files?.[0] ?? null); setUploadMessage(""); }} />
+            onChange={event => { setFile(event.target.files?.[0] ?? null); setUploadStatus(null); }} />
           <label className="extract-option"><input type="checkbox" checked={extractGraph} disabled={busy}
-            onChange={event => setExtractGraph(event.target.checked)} /> Extract facts for Local Graph RAG (uses API credits)</label>
+            onChange={event => setExtractGraph(event.target.checked)} /> Extract knowledge graph facts (uses API credits)</label>
           <button onClick={upload} disabled={busy || !file}>Upload</button>
-          {uploadMessage && <p className={uploadError ? "evaluation-error" : "muted"} role={uploadError ? "alert" : "status"}>{uploadMessage}</p>}
+          {uploadMessage && <p className={uploadStatus?.error ? "evaluation-error" : "muted"}
+            role={uploadStatus?.error ? "alert" : "status"}>{uploadMessage}</p>}
+          <h2 className="section-title">Community index</h2>
+          {communityUpload && <>
+            <label htmlFor="community-scope" className="muted">Community scope</label>
+            <select id="community-scope" disabled={busy} value={showUploadIndex ? "upload" : "seed"} onChange={event => {
+              const upload = event.target.value === "upload";
+              setShowUploadIndex(upload);
+              setCommunityMessage("");
+              void refreshCommunities(upload ? communityUpload.document_id : undefined);
+            }}>
+              <option value="seed">Built-in documents</option>
+              <option value="upload">{communityUpload.filename}</option>
+            </select>
+          </>}
+          {communityIndex && <>
+            <p className="muted">{communityIndex.stale ? "Reports need refreshing after a knowledge graph change."
+              : communityIndex.ready ? "Ready for Global Graph RAG." : "Prepare community reports from the extracted knowledge graph."}</p>
+            <button onClick={buildCommunities} disabled={busy}>
+              {communityIndex.ready || communityIndex.stale ? "Refresh community reports" : "Build community reports"}
+            </button>
+            <p className="muted">Report generation uses API credits. Matching reports are reused.</p>
+            <CommunityReports index={communityIndex} />
+          </>}
+          {communityIndex === null && <>
+            <p className="muted">Community index status is unavailable.</p>
+            <button onClick={() => refreshCommunities(communityDocument)} disabled={busy}>Check community index</button>
+          </>}
+          {communityMessage && <p className="muted" role="status">{communityMessage}</p>}
         </section>
       </div>
     </main>
   );
+}
+
+function CommunityReports({ index }: { index: CommunityIndex }) {
+  if (!index.reports.length) return null;
+  return <details className="community-reports">
+    <summary>{index.communities} communities · {index.reports.length} reports</summary>
+    <p className="muted">{index.isolated} isolated entities</p>
+    <ul>{index.levels.map(level => <li key={level.level}>
+      Level {level.level} · {level.communities} communities · {level.reports} reports · {level.min_size}–{level.max_size} members
+    </li>)}</ul>
+    {index.reports.map(report => <details key={report.id}>
+      <summary>Level {report.level} · {report.title}</summary>
+      <p>{report.summary}</p>
+      {report.sources.length > 0 && <ul className="muted">{report.sources.map(source => <li key={source}>{source}</li>)}</ul>}
+    </details>)}
+  </details>;
 }

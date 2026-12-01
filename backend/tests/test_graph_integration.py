@@ -1,163 +1,245 @@
-"""Opt-in only: TEST_NEO4J_URI and TEST_NEO4J_DISPOSABLE=yes must identify an empty throwaway database."""
+"""Opt-in integration check; requires an empty, disposable Neo4j database."""
 
-import json
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
-from uuid import NAMESPACE_URL, uuid5
 
 from langchain_core.documents import Document
 
-from app import graph, graph_seed, rag
+from app import graph_store
+from app.communities import Community, CommunityReport, community_config_key
 from app.config import Settings
+from app.graph_store import SEED_DATASET, UPLOAD_DATASET
 
-ROOT = Path(__file__).resolve().parents[2]
+
+def uploaded(identity: str, index: int = 0, *, chunk_id: str | None = None) -> Document:
+    return Document(id=chunk_id or f"{identity}-{index}", page_content=f"Stored text {identity} {index}.", metadata={
+        "source": f"uploads/{identity}/note.txt", "document_id": identity, "filename": "note.txt",
+        "chunk": index, "page": index, "kind": "upload",
+    })
 
 
-@unittest.skipUnless(os.getenv("TEST_NEO4J_URI") and os.getenv("TEST_NEO4J_DISPOSABLE") == "yes", "NOT RUN: requires an explicitly disposable empty Neo4j")
+@unittest.skipUnless(os.getenv("TEST_NEO4J_URI") and os.getenv("TEST_NEO4J_DISPOSABLE") == "yes",
+                     "Requires a disposable empty Neo4j instance.")
 class Neo4jIntegrationTests(unittest.TestCase):
-    def test_real_sync_idempotence_document_graph_queries_and_evaluation_sources(self):
-        settings = Settings(neo4j_uri=os.environ["TEST_NEO4J_URI"], neo4j_username="neo4j", neo4j_database="neo4j",
+    def test_seed_rechunk_keeps_original_reviewed_evidence_and_exercise_eight(self):
+        settings = Settings(neo4j_uri=os.environ["TEST_NEO4J_URI"],
                             neo4j_password=os.getenv("TEST_NEO4J_PASSWORD", "enterprise-demo-password"))
-        with patch.object(graph, "get_settings", return_value=settings), patch.object(rag, "SEED_DIR", ROOT / "data/seed"):
-            with graph.graph_driver() as driver, graph.graph_session(driver) as session:
-                count = session.run("MATCH (n) RETURN count(n) AS count").single()["count"]
-                self.assertEqual(count, 0, "Refusing to test a nonempty database; use a disposable container without volumes.")
-                nodes, edges = graph_seed.seed_graph()
-                original, original_ids = rag.seed_chunks()
-                document_count = len(list(rag.SEED_DIR.rglob("*.md")))
-                # A previous installation has a second business label, relationship UUIDs and duplicate source fields.
-                legacy = session.run(
-                    "CREATE (:Chunk {dataset:$seed}), (p:Entity:Person {id:'person:nora-varga', dataset:$seed}), "
-                    "(d:Entity:Department {id:'department:it', dataset:$seed}), "
-                    "(p)-[r:WORKS_IN {id:'old-link', dataset:$seed}]->(d), "
-                    "(u:Document {id:'document:upload:legacy', document_id:'legacy', source:'uploads/legacy/note.txt', "
-                    "filename:'note.txt', dataset:$uploads}), (c:Chunk {id:'legacy-chunk', text:'Approved budget.', "
-                    "chunk:0, source:'uploads/legacy/note.txt', document_id:'legacy', dataset:$uploads}), "
-                    "(u)-[:CONTAINS {id:'old-contains', dataset:$uploads}]->(c) "
-                    "RETURN elementId(p) AS person, elementId(r) AS link",
-                    seed=graph_seed.DATASET, uploads=graph_seed.UPLOAD_DATASET).single()
-                self.assertFalse(graph.graph_status()["ready"])
-                first = graph_seed.sync_seed()
-                before = session.run("MATCH (n) RETURN n.id AS id, properties(n) AS properties ORDER BY id").data()
-                edges_before = session.run("MATCH (a)-[r]->(b) RETURN a.id AS start, b.id AS end, type(r) AS kind, properties(r) AS properties ORDER BY start, kind, end").data()
-                self.assertEqual(graph_seed.sync_seed(), first)
-                self.assertEqual(session.run("MATCH (n) RETURN n.id AS id, properties(n) AS properties ORDER BY id").data(), before)
-                self.assertEqual(session.run("MATCH (a)-[r]->(b) RETURN a.id AS start, b.id AS end, type(r) AS kind, properties(r) AS properties ORDER BY start, kind, end").data(), edges_before)
-                self.assertEqual(first, {"entities": len({item[0] for item in graph_seed.NODES}), "documents": document_count, "chunks": len(original), "relationships": len(edges)})
-                self.assertTrue(graph.graph_status()["ready"])
+        with (patch.object(graph_store, "get_settings", return_value=settings),
+              graph_store.graph_driver() as driver, graph_store.graph_session(driver) as session,
+              session.begin_transaction() as tx):
+            source = "historical.md"
+            original = [Document(id=f"old-{i}", page_content=text, metadata={
+                "source": source, "document_id": "original", "chunk": i,
+            }) for i, text in enumerate(["August outage.", "The supplier served Atlas.", "Node proof.", "Unused."])]
+            current = [Document(id="new-graph", page_content="Updated source.", metadata={
+                "source": source, "document_id": "original", "chunk": 0, "reference": source + "#graph-2600-260:0",
+            })]
+            old_rows, new_rows = graph_store.document_rows(original), graph_store.document_rows(current)
+            graph_store.write_documents(tx, old_rows)
+            tx.run("""
+                CREATE (i:Incident {id:'incident:atlas', date:'August', dataset:$scope, chunk_ids:['old-2']}),
+                       (p:Project {id:'project:atlas', name:'Atlas', dataset:$scope}),
+                       (v:Vendor {id:'vendor:service', name:'Supplier', dataset:$scope}),
+                       (i)-[:AFFECTS {dataset:$scope, chunk_ids:['old-0'], evidence_sources:[$source], quotes:['August']}]->(p),
+                       (v)-[:SUPPLIES {dataset:$scope, chunk_ids:['old-1'], evidence_sources:[$source], quotes:['supplier']}]->(p)
+                WITH i
+                MATCH (d:Document {source:$source})
+                CREATE (i)-[:SUPPORTED_BY {dataset:$scope}]->(d)
+            """, scope=SEED_DATASET, source=source).consume()
+            exercise = (Path(__file__).parents[1] / "graph.cypher").read_text(encoding="utf-8").split("// 8.")[1].split("\n", 1)[1]
+            before = tx.run(exercise).data()
+            self.assertEqual(len(before), 2)
+            for rows in (new_rows, new_rows, old_rows, new_rows):
+                graph_store.write_documents(tx, rows)
+                self.assertEqual(tx.run(exercise).data(), before)
+            historical = tx.run("""
+                MATCH (:HistoricalDocument {source:$source})-[:CONTAINS]->(c:HistoricalChunk)
+                RETURN c.id AS id ORDER BY id
+            """, source=source).value()
+            self.assertEqual(historical, ["old-0", "old-1", "old-2"])
+            self.assertEqual(tx.run("MATCH (:Document {source:$source})-[:CONTAINS]->(c) RETURN c.id",
+                                    source=source).value(), ["new-graph"])
+            replacement = Document(id="other", page_content="Separate source.", metadata={
+                "source": "other.md", "document_id": "other", "chunk": 0,
+            })
+            graph_store.write_documents(tx, graph_store.document_rows([replacement]))
+            self.assertEqual(tx.run(exercise).data(), before)
+            self.assertEqual(tx.run("""
+                MATCH (:Incident {id:'incident:atlas'})-[r:SUPPORTED_BY]->(d:HistoricalDocument)
+                RETURN d.source AS source, r.dataset AS dataset
+            """).single().data(), {"source": source, "dataset": SEED_DATASET})
+            tx.rollback()
 
-                migrated = session.run(
-                    "MATCH (p:Person {id:'person:nora-varga'})-[r:WORKS_IN]->(:Department) "
-                    "RETURN elementId(p) AS person, elementId(r) AS link, labels(p) AS labels, r.id AS old_id, r.quotes AS quotes"
-                ).single()
-                self.assertEqual((migrated["person"], migrated["link"]), (legacy["person"], legacy["link"]))
-                self.assertEqual(migrated["labels"], ["Person"])
-                self.assertIsNone(migrated["old_id"])
-                self.assertEqual(len(migrated["quotes"]), 2)
-                for identity, node in nodes.items():
-                    if node.label in graph_seed.LABELS:
-                        plan = graph.CypherPlan(operation="entity", entity_id=identity)
-                        _, references, missing = graph.graph_context(plan)
-                        self.assertIsNone(missing)
-                        self.assertEqual({r["source"] for r in references}, {e.source for e in node.evidence})
-                legacy_doc = Document(page_content="Approved budget.", metadata={"source": "uploads/legacy/note.txt",
-                                      "document_id": "legacy", "filename": "note.txt", "chunk": 0})
-                _, references, missing = graph.retrieve_upload("budget", "note.txt", 4)
-                self.assertIsNone(missing)
-                self.assertEqual(references[0]["reference"], "uploads/legacy/note.txt#0")
-                self.assertFalse(graph_seed.sync_upload([legacy_doc], ["legacy-chunk"]))
-                stored = session.run("MATCH (:Document)-[r:CONTAINS]->(c:Chunk {id:'legacy-chunk'}) RETURN c.source AS old_source, r.id AS old_id, c.text AS text").single()
-                self.assertEqual(stored.data(), {"old_source": None, "old_id": None, "text": "Approved budget."})
-
-                text = (ROOT / "backend/graph.cypher").read_text(encoding="utf-8")
-                lines = []
-                for line in text.splitlines():
-                    if not line.lstrip().startswith("//"):
-                        lines.append(line)
-                statements = []
-                for statement in "\n".join(lines).split(";"):
-                    if statement.strip():
-                        statements.append(statement.strip())
-                self.assertEqual(len(statements), 8)
-                results = []
-                for statement in statements:
-                    results.append(session.run(statement).data())
-                self.assertEqual(results[0], [{"documents": document_count, "chunks": len(original)}])
-                chunk_counts = {}
-                for document in original:
-                    source = document.metadata["source"]
-                    chunk_counts[source] = chunk_counts.get(source, 0) + 1
-                self.assertEqual(results[1][0]["chunks"], max(chunk_counts.values()))
-                self.assertEqual(len(results[2]), list(chunk_counts.values()).count(min(chunk_counts.values())))
-                self.assertEqual(results[3], [])
-                self.assertEqual(results[4][0]["leader"], "Tamás Fekete")
-                self.assertEqual(results[4][0]["department"], "HR")
-                self.assertEqual(len(results[4][0]["sources"]), 3)
-                self.assertEqual(len(results[5]), sum(node[1] == "Vendor" for node in graph_seed.NODES))
-                for row in results[5]:
-                    self.assertGreaterEqual(row["projects"], 1)
-                self.assertEqual(len(results[6]), len({item[:3] for item in graph_seed.RELATIONSHIPS}))
-                self.assertEqual({row["source"] for row in results[7]}, {"incidents/atlas.md", "vendors/novacloud.md", "vendors/safedesk.md"})
-
-                plans = [
-                    ("project_leader", "project:atlas-archive"), ("entity", "policy:access"), ("entity", "incident:bridge"),
-                    ("unsupported", None), ("vendor_department", "vendor:clearid"), ("vendor_leader", "vendor:dataloom"),
-                    ("incident_vendor", "incident:atlas"), ("leader_department", "project:atlas-archive"),
-                    ("projects", None), ("suppliers", None), ("incidents", None), ("policies", None),
-                ]
-                questions = json.loads((ROOT / "evaluation/questions.json").read_text(encoding="utf-8"))
-                for (operation, entity_id), question in zip(plans, questions):
-                    with self.subTest(question=question["id"]):
-                        context, sources, missing = graph.graph_context(graph.CypherPlan(operation=operation, entity_id=entity_id))
-                        if operation == "unsupported":
-                            self.assertEqual((context, sources, missing), ("", [], graph.UNSUPPORTED))
-                            continue
-                        self.assertIsNone(missing)
-                        self.assertTrue(context)
-                        self.assertEqual({source["source"] for source in sources}, set(question["required_sources"]))
-
-                fixture, fixture_ids = [], []
-                for index, content in enumerate(rag.text_splitter().split_text("Minimal multi chunk fixture. " * 60)):
-                    fixture.append(Document(page_content=content, metadata={"source": "test/sequence.md", "document_id": "sequence", "chunk": index}))
-                    fixture_ids.append(str(uuid5(NAMESPACE_URL, f"test:sequence:{index}:{content}")))
-                self.assertGreater(len(fixture), 1)
-                with patch.object(graph_seed, "seed_chunks", return_value=(original + fixture, original_ids + fixture_ids)):
-                    graph_seed.sync_seed()
-                    graph_seed.sync_seed()
-                sequence = session.run("MATCH (:Document {source: 'test/sequence.md'})-[:CONTAINS]->(a:Chunk)-[:NEXT_CHUNK]->(b:Chunk) RETURN a.chunk AS start, b.chunk AS end ORDER BY start").data()
-                expected = []
-                for index in range(len(fixture) - 1):
-                    expected.append({"start": index, "end": index + 1})
-                self.assertEqual(sequence, expected)
-                # Reverting the fixture removes only obsolete records from this managed dataset.
-                self.assertEqual(graph_seed.sync_seed(), first)
-                self.assertEqual(session.run("MATCH (n) WHERE n.source = 'test/sequence.md' RETURN count(n) AS count").single()["count"], 0)
-
-                uploaded = []
-                for index, document in enumerate(fixture):
-                    metadata = {"source": "uploads/fixture/sequence.md", "document_id": "fixture", "filename": "sequence.md",
-                                "chunk": index, "kind": "upload", "page": index}
-                    uploaded.append(Document(page_content=document.page_content, metadata=metadata))
-                with ThreadPoolExecutor(max_workers=2) as workers:
-                    first_write = workers.submit(graph_seed.sync_upload, uploaded, fixture_ids)
-                    second_write = workers.submit(graph_seed.sync_upload, uploaded, fixture_ids)
-                    self.assertCountEqual([first_write.result(timeout=15), second_write.result(timeout=15)], [True, False])
-                self.assertFalse(graph_seed.sync_upload(uploaded, fixture_ids))
-                self.assertEqual(graph_seed.sync_seed(), first)
+    def test_shared_upload_sync_preserves_ids_and_removes_only_owned_obsolete_chunks(self):
+        settings = Settings(neo4j_uri=os.environ["TEST_NEO4J_URI"],
+                            neo4j_password=os.getenv("TEST_NEO4J_PASSWORD", "enterprise-demo-password"))
+        with patch.object(graph_store, "get_settings", return_value=settings):
+            with graph_store.graph_driver() as driver, graph_store.graph_session(driver) as session:
+                self.assertEqual(session.run("MATCH (n) RETURN count(n) AS count").single()["count"], 0)
+                legacy_id = session.run(
+                    "CREATE (d:Document {id:'document:upload:legacy', source:'uploads/legacy/note.txt', "
+                    "document_id:'legacy', filename:'note.txt', dataset:$uploads}), "
+                    "(c:Chunk {id:'legacy-chunk', source:'uploads/legacy/note.txt', document_id:'legacy', "
+                    "text:'Stored text legacy 0.', chunk:0, page:0, dataset:$uploads}), "
+                    "(d)-[:CONTAINS {id:'old-contains', dataset:$uploads}]->(c), "
+                    "(:Person {id:'person:historic', dataset:$seed}), (:Chunk {id:'built-in', dataset:$seed}) "
+                    "RETURN elementId(c) AS chunk",
+                    uploads=UPLOAD_DATASET, seed=SEED_DATASET,
+                ).single()["chunk"]
+                self.assertFalse(graph_store.sync_upload([uploaded("legacy", chunk_id="legacy-chunk")]))
                 record = session.run(
-                    "MATCH (d:Document {dataset: $dataset})-[:CONTAINS]->(c:Chunk)-[r:NEXT_CHUNK]->(:Chunk) "
-                    "RETURN count(DISTINCT d) AS documents, count(r) AS links",
-                    dataset=graph_seed.UPLOAD_DATASET,
-                ).single()
-                self.assertEqual((record["documents"], record["links"]), (1, len(uploaded) - 1))
-                _, sources, missing = graph.retrieve_upload("multi chunk", "sequence.md", 4)
-                self.assertIsNone(missing)
-                self.assertTrue(sources)
-                self.assertTrue(all(source["source"] == "uploads/fixture/sequence.md" for source in sources))
-                self.assertTrue(graph.graph_status()["uploads_ready"])
+                    "MATCH (:Document)-[r:CONTAINS]->(c:Chunk {id:'legacy-chunk'}) "
+                    "RETURN elementId(c) AS chunk, r.id AS relationship, c.source AS source, c.page AS page"
+                ).single().data()
+                self.assertEqual(record, {"chunk": legacy_id, "relationship": None, "source": None, "page": 0})
+
+                documents = [uploaded("new", index) for index in range(3)]
+                with ThreadPoolExecutor(max_workers=2) as workers:
+                    first = workers.submit(graph_store.sync_upload, list(reversed(documents)))
+                    second = workers.submit(graph_store.sync_upload, documents)
+                    self.assertCountEqual([first.result(timeout=15), second.result(timeout=15)], [True, False])
+                self.assertFalse(graph_store.sync_upload(documents))
+                chain = session.run(
+                    "MATCH (:Document {id:'document:upload:new'})-[:CONTAINS]->(a:Chunk)-[:NEXT_CHUNK]->(b:Chunk) "
+                    "RETURN a.id AS start, b.id AS end ORDER BY start"
+                ).data()
+                self.assertEqual(chain, [{"start": "new-0", "end": "new-1"}, {"start": "new-1", "end": "new-2"}])
+
+                # Repair an obsolete edge between retained chunks and an erroneous extra owner.
+                session.run(
+                    "MATCH (d:Document {id:'document:upload:new'}), (a:Chunk {id:'new-0'}), "
+                    "(b:Chunk {id:'new-1'}), (other:Chunk {id:'legacy-chunk'}) "
+                    "CREATE (b)-[:NEXT_CHUNK {dataset:$scope}]->(a), (d)-[:CONTAINS {dataset:$scope}]->(other), "
+                    "(d)-[:CONTAINS {dataset:$scope}]->(a)",
+                    scope=UPLOAD_DATASET,
+                ).consume()
+                self.assertTrue(graph_store.sync_upload(documents))
+                self.assertFalse(graph_store.sync_upload(documents))
+                remaining = session.run(
+                    "MATCH (a:Chunk)-[:NEXT_CHUNK]->(b:Chunk) RETURN a.id AS start, b.id AS end ORDER BY start"
+                ).data()
+                self.assertEqual(remaining, chain)
+                self.assertEqual(session.run(
+                    "MATCH (d)-[:CONTAINS]->(:Chunk {id:'legacy-chunk'}) RETURN d.id AS owner"
+                ).single(strict=True)["owner"], "document:upload:legacy")
+                self.assertTrue(graph_store.sync_upload(documents[:2]))
+                rows = session.run("MATCH (c:Chunk) RETURN c.id AS id ORDER BY id").data()
+                self.assertEqual([row["id"] for row in rows], ["built-in", "legacy-chunk", "new-0", "new-1"])
+                self.assertEqual(session.run("MATCH (:Person {id:'person:historic'}) RETURN count(*) AS count").single()["count"], 1)
+
+                # An explicit extraction can replace legacy chunks; ordinary retries must keep its evidence.
+                migrated = uploaded("new", chunk_id="new-graph-id")
+                migrated.metadata["reference"] = migrated.metadata["source"] + "#graph-1300-130:0"
+                proof = graph_store.Evidence(migrated.metadata["source"], migrated.page_content, migrated.id)
+                node = graph_store.EntityNode("Person", "Mira", ["Lead"], [proof], [1.0] + [0.0] * 1535)
+
+                def publish(tx, document, entity):
+                    rows = graph_store.document_rows([document], upload=True)
+                    return graph_store.write_extracted(tx, {"person:new": entity}, {}, fingerprint="fixture",
+                                                       snapshot=document.id, document_id="new", documents=rows)
+
+                self.assertTrue(session.execute_write(publish, migrated, node))
+                self.assertFalse(graph_store.sync_upload(documents))
+                self.assertFalse(session.execute_write(publish, migrated, node))
+                broken = replace(node, evidence=[graph_store.Evidence(proof.source, "invented quote", "broken")])
+                with self.assertRaisesRegex(ValueError, "missing chunk or quote"):
+                    session.execute_write(publish, uploaded("new", chunk_id="broken"), broken)
+                self.assertEqual(graph_store.current_extraction_snapshot("new"), migrated.id)
+                current = session.run("""
+                    MATCH (:Document {document_id:'new'})-[:CONTAINS]->(c:Chunk)
+                    RETURN c.id AS id, c.reference AS reference
+                """).data()
+                self.assertEqual(current, [{"id": migrated.id, "reference": migrated.metadata["reference"]}])
+
+
+@unittest.skipUnless(os.getenv("TEST_NEO4J_COMMUNITY_URI") and os.getenv("TEST_NEO4J_DISPOSABLE") == "yes",
+                     "Requires a separate disposable empty Neo4j instance.")
+class CommunityIndexIntegrationTests(unittest.TestCase):
+    def test_scope_hierarchy_sources_and_transactional_replacement(self):
+        settings = Settings(neo4j_uri=os.environ["TEST_NEO4J_COMMUNITY_URI"])
+        key = community_config_key()
+        with (patch.object(graph_store, "get_settings", return_value=settings),
+              patch.object(graph_store, "seed_fingerprint", return_value="fixture"),
+              graph_store.graph_driver() as driver, graph_store.graph_session(driver) as session):
+            self.assertEqual(session.run("MATCH (n) RETURN count(n) AS count").single()["count"], 0)
+            for owner, text, dataset in ((None, "Anna owns the policy.", SEED_DATASET),
+                                         ("u", "Bela owns the checklist.", UPLOAD_DATASET)):
+                scope = graph_store.extraction_marker(owner)
+                business = graph_store.extracted_dataset(owner)
+                session.run("""
+                    CREATE (:ExtractionRun {id:$scope, snapshot:'v1', fingerprint:'fixture'}),
+                      (d:Document {id:$did, source:$source, document_id:$owner, dataset:$dataset}),
+                      (c:Chunk {id:$cid, chunk:0, text:$text, dataset:$dataset}),
+                      (d)-[:CONTAINS {dataset:$dataset}]->(c),
+                      (:Person {id:$person, name:'Policy owner', description:$text, dataset:$business,
+                         upload_document_id:$owner, quotes:[$text], chunk_ids:[$cid], evidence_sources:[$source]})
+                """, scope=scope, did=f"{scope}-d", cid=f"{scope}-c", source=f"{scope}.md", owner=owner,
+                    person=f"{scope}-p", text=text, dataset=dataset, business=business).consume()
+                if owner is None:
+                    session.run("""
+                        MATCH (d:Document {id:$doc}), (p:Person {id:$person})
+                        CREATE (d)-[:CONTAINS]->(:Chunk {id:'seed-child-proof', chunk:1, text:$text, dataset:$dataset})
+                        SET p.quotes = p.quotes + [$text, 'fabricated claim'],
+                            p.chunk_ids = p.chunk_ids + ['seed-child-proof', 'seed-child-proof'],
+                            p.evidence_sources = p.evidence_sources + [d.source, d.source]
+                    """, doc=f"{scope}-d", person=f"{scope}-p", text=text, dataset=dataset).consume()
+                if owner:
+                    # Previously deduplicated uploads can share text with another document.
+                    session.run("""
+                        MATCH (c:Chunk {id:$id})
+                        CREATE (:Document {id:'other', document_id:'other', dataset:$dataset, source:'other.md'})-[:CONTAINS]->(c)
+                        SET c.reference = 'other.md#graph-2600-260:0'
+                    """, id=f"{scope}-c", dataset=dataset).consume()
+                snapshot, entities, edges, proven = graph_store.read_community_graph(owner)
+                self.assertNotIn("fabricated claim", [proof.quote for proof in entities[f"{scope}-p"].evidence])
+                self.assertEqual(entities.keys(), {f"{scope}-p"})
+                self.assertFalse(edges)
+                reference = f"{scope}.md#graph-2600-260:0" if owner else f"{scope}.md#0"
+                expected = {reference} if owner else {reference, f"{scope}.md#1"}
+                self.assertEqual({proof["reference"] for proof in proven.values()}, expected)
+                top = Community(f"{scope}-top", 0, None, tuple(entities), bool(owner))
+                hierarchy = [top]
+                reports = {top.id: CommunityReport(title="Top", summary=text, sources=[reference])}
+                if owner is None:
+                    child = Community("seed-child", 1, top.id, tuple(entities), False)
+                    hierarchy.append(child)
+                    reports[child.id] = CommunityReport(title="Child", summary=text, sources=[f"{scope}.md#1"])
+                graph_store.publish_community_index(snapshot, key, hierarchy, reports, proven_sources=proven,
+                                                    document_id=owner)
+                with self.assertRaisesRegex(ValueError, "member is absent"):
+                    graph_store.publish_community_index(snapshot, key, [replace(top, members=("foreign",))],
+                                                        reports, proven_sources=proven, document_id=owner)
+                available = graph_store.community_index_status(key, document_id=owner)
+                self.assertTrue(available["ready"])
+                self.assertEqual(available["reports"][0]["sources"], [reference])
+            self.assertEqual([row["title"] for row in graph_store.read_community_reports(1, seed_only=True)], ["Child"])
+            self.assertEqual({row["title"] for row in graph_store.read_community_reports(1)}, {"Child", "Top"})
+            shared = next(row for row in graph_store.read_community_reports(1) if row["title"] == "Top")
+            self.assertEqual(shared["sources"][0]["reference"], "extracted-uploads:u.md#graph-2600-260:0")
+            session.run("""
+                MATCH (d:Document)-[:CONTAINS]->(c:Chunk {id:'seed-child-proof'})
+                CREATE (:Document {id:'duplicate-owner', dataset:d.dataset, source:d.source})-[:CONTAINS]->(c)
+            """).consume()
+            with self.assertRaisesRegex(ValueError, "Ambiguous community source"):
+                graph_store.read_community_graph()
+            self.assertTrue(graph_store.community_index_status(key)["stale"])
+            session.run("MATCH (d:Document {id:'duplicate-owner'}) DETACH DELETE d").consume()
+            session.run("MATCH (c:Chunk {id:'extracted-uploads:u-c'}) SET c.id='changed-upload-chunk'").consume()
+            self.assertTrue(graph_store.community_index_status(key, document_id="u")["stale"])
+            self.assertFalse(graph_store.community_index_status(key)["uploads_ready"])
+            self.assertEqual([row["title"] for row in graph_store.read_community_reports(1)], ["Child"])
+            session.run("MATCH (r:ExtractionRun {id:$scope}) SET r.snapshot='v2'",
+                        scope=graph_store.extraction_marker("u")).consume()
+            self.assertTrue(graph_store.community_index_status(key, document_id="u")["stale"])
+            self.assertEqual(len(graph_store.read_community_reports()), 1)
+            session.run("MATCH (c:Chunk {id:'seed-child-proof'}) SET c.id='different-content-id'").consume()
+            self.assertTrue(graph_store.community_index_status(key)["stale"])
+            with self.assertRaises(graph_store.CommunityIndexUnavailable):
+                graph_store.read_community_reports(level=0, seed_only=True)
 
 
 if __name__ == "__main__":

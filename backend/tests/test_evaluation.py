@@ -101,17 +101,29 @@ class EvaluationTests(unittest.TestCase):
                 self.assertIsNone(result["summary"]["average_source_coverage"])
                 self.assertIsNone(result["summary"]["average_response_time_seconds"])
 
+    def test_auto_rubric_uses_question_wording_and_keeps_an_unavailable_selected_route(self):
+        reply = {**ANSWER, "status": "error", "routed_mode": "global-graph", "note": "Rebuild the community reports.",
+                 "routing": {"calls": 1, "seconds": 0.1}}
+        answer = Mock(return_value=reply)
+        result = run_evaluation(QUESTIONS[8:9], answer, system="auto")
+        row, = result["results"]
+        self.assertEqual(row["acceptable_modes"], ["global-graph"])
+        self.assertEqual(row["routed_mode"], "global-graph")
+        self.assertEqual(row["error"], "Rebuild the community reports.")
+        self.assertEqual(result["summary"]["successful"], 0)
+        answer.assert_called_once_with(QUESTIONS[8]["question"], 4)
+        changed = {**QUESTIONS[8], "question": "Which office stays open late?"}
+        self.assertNotIn("acceptable_modes", run_evaluation([changed], answer, system="auto")["results"][0])
+
 
 class EvaluationApiTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(main.app)
         self.addCleanup(self.client.close)
-        readiness = patch.object(evaluation, "corpus_status", return_value={"seed_ready": True})
-        readiness.start()
-        self.addCleanup(readiness.stop)
-        manifest = patch.object(evaluation, "seed_manifest", return_value={"documents": 34, "chunks": 158, "top_k": 4, "fingerprint": "offline"})
-        manifest.start()
-        self.addCleanup(manifest.stop)
+        self.enterContext(patch.object(evaluation, "corpus_status", return_value={"seed_ready": True}))
+        self.enterContext(patch.object(evaluation, "seed_manifest",
+                                       return_value={"documents": 34, "chunks": 158, "top_k": 4, "fingerprint": "offline"}))
+        self.enterContext(patch.object(evaluation, "current_extraction_snapshot", return_value="graph-offline"))
 
     def test_post_returns_all_twelve_results_and_metrics(self):
         with patch.object(main, "Path", return_value=QUESTIONS_PATH), patch.object(evaluation, "answer", return_value=ANSWER) as answer:
@@ -156,6 +168,14 @@ class EvaluationApiTests(unittest.TestCase):
             self.assertEqual(self.client.get("/api/evaluate").status_code, 405)
             answer.assert_not_called()
 
+    def test_legacy_evaluation_modes_are_rejected_without_retrieval(self):
+        with patch.object(main, "evaluate_corpus") as run:
+            for system in ("graph", "vector"):
+                response = self.client.post("/api/evaluate", json={"system": system})
+                self.assertEqual(response.status_code, 422)
+            self.assertEqual(self.client.get("/api/graph").status_code, 404)
+            run.assert_not_called()
+
     def test_unavailable_question_file_returns_503_without_rag_calls(self):
         with patch.object(main, "load_questions", side_effect=FileNotFoundError), patch.object(evaluation, "answer") as answer:
             response = self.client.post("/api/evaluate")
@@ -163,11 +183,33 @@ class EvaluationApiTests(unittest.TestCase):
         self.assertEqual(response.json(), {"detail": "Test questions are unavailable."})
         answer.assert_not_called()
 
-    def test_request_dependency_can_supply_questions_and_mode(self):
-        with patch.dict(main.app.dependency_overrides, {main.evaluation_input: lambda: (QUESTIONS[:1], "standard")}), patch.object(evaluation, "answer", return_value=ANSWER):
-            response = self.client.post("/api/evaluate")
+    def test_request_evaluates_loaded_questions_in_the_selected_mode(self):
+        response_data = {**ANSWER, "fallback": "standard", "calls": {"llm": 2, "vector_searches": 9, "graph_queries": 3}}
+        with (patch.object(main, "load_questions", return_value=QUESTIONS[:1]),
+              patch.object(evaluation, "local_status", return_value={"ready": True}),
+              patch.object(evaluation, "with_local_fallback", return_value=response_data) as answer):
+            response = self.client.post("/api/evaluate", json={"system": "local-graph"})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["results"][0]["id"], QUESTIONS[0]["id"])
+        self.assertEqual(response.json()["system"], "local-graph")
+        self.assertEqual(response.json()["results"][0]["fallback"], "standard")
+        self.assertEqual(response.json()["summary"]["calls"], response_data["calls"])
+        self.assertNotIn("subgraph", response.json()["results"][0])
+        answer.assert_called_once_with(QUESTIONS[0]["question"], 4)
+
+    def test_global_evaluation_requires_seed_reports_and_rejects_a_moving_graph(self):
+        with (patch.object(main, "load_questions", return_value=QUESTIONS[:1]),
+              patch.object(evaluation, "read_community_reports",
+                           side_effect=[evaluation.CommunityIndexUnavailable("Refresh community reports."), [{"id": "one"}]]) as reports,
+              patch.object(evaluation, "current_extraction_snapshot", side_effect=["first", "second"]),
+              patch.object(evaluation, "global_answer", return_value=ANSWER) as answer):
+            self.assertEqual(self.client.post("/api/evaluate", json={"system": "global-graph"}).status_code, 409)
+            answer.assert_not_called()
+            response = self.client.post("/api/evaluate", json={"system": "global-graph"})
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("knowledge graph changed", response.json()["detail"])
+        self.assertEqual(reports.call_args_list, [call(seed_only=True), call(seed_only=True)])
+        answer.assert_called_once_with(QUESTIONS[0]["question"], 4)
 
     def test_startup_validates_configuration_without_connecting(self):
         self.addCleanup(get_settings.cache_clear)

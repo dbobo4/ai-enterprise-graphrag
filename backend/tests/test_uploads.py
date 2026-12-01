@@ -20,7 +20,8 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from qdrant_client import QdrantClient, models
 
-from app import graph_seed, main, rag, uploads
+from app import graph_store, main, rag, uploads
+from app.config import Settings
 
 PROJECT = Path(__file__).resolve().parents[2]
 TEXT = "Uploaded knowledge for testing."
@@ -83,7 +84,7 @@ class UploadTests(unittest.TestCase):
         self.stack.enter_context(patch.object(uploads, "UPLOAD_DIR", self.root))
         self.stack.enter_context(patch.object(rag, "client", return_value=self.db))
         self.graph_nodes = {}
-        self.graph_edges = {}
+        self.graph_edges = set()
         self.graph = self.stack.enter_context(patch.object(uploads, "sync_upload", side_effect=self.save_graph))
         self.stack.enter_context(patch.dict(os.environ, {"LANGSMITH_TRACING": "false", "LANGCHAIN_TRACING_V2": "false"}))
         self.embeddings = FakeEmbeddings()
@@ -92,11 +93,17 @@ class UploadTests(unittest.TestCase):
         self.client = TestClient(main.app)
         self.addCleanup(self.client.close)
 
-    def save_graph(self, documents, ids):
-        nodes, edges = graph_seed.document_graph(documents, ids, graph_seed.UPLOAD_DATASET)
+    def save_graph(self, documents):
         before = (len(self.graph_nodes), len(self.graph_edges))
-        self.graph_nodes.update(nodes)
-        self.graph_edges.update(edges)
+        for document in graph_store.document_rows(documents, upload=True):
+            owner = document["properties"]
+            self.graph_nodes[owner["id"]] = owner
+            chunks = document["chunks"]
+            for index, chunk in enumerate(chunks):
+                self.graph_nodes[chunk["id"]] = chunk
+                self.graph_edges.add((owner["id"], "CONTAINS", chunk["id"]))
+                if index:
+                    self.graph_edges.add((chunks[index - 1]["id"], "NEXT_CHUNK", chunk["id"]))
         return before != (len(self.graph_nodes), len(self.graph_edges))
 
     def test_all_six_formats_are_loaded_saved_and_indexed(self):
@@ -118,11 +125,13 @@ class UploadTests(unittest.TestCase):
                     self.assertNotIn("FORMULA_MUST_NOT_RUN", point.payload["page_content"])
                     self.assertEqual(point.payload["metadata"]["source"], result["source"])
                     self.assertEqual(point.payload["metadata"]["kind"], "upload")
-                    chunk = self.graph_nodes[str(point.id)].attributes
-                    self.assertEqual(chunk["text"], point.payload["page_content"])
                     owner = "document:upload:" + result["document_id"]
-                    self.assertIn((owner, "CONTAINS", str(point.id)), self.graph_edges)
-                    self.assertEqual(self.graph_nodes[owner].attributes["source"], result["source"])
+                    chunk_id, = [target for start, kind, target in self.graph_edges if start == owner and kind == "CONTAINS"]
+                    self.assertNotEqual(chunk_id, str(point.id))
+                    chunk = self.graph_nodes[chunk_id]
+                    self.assertEqual(chunk["text"], point.payload["page_content"])
+                    self.assertEqual(chunk["reference"], result["source"] + "#graph-1300-130:0")
+                    self.assertEqual(self.graph_nodes[owner]["source"], result["source"])
                     for key in ("page", "sheet"):
                         if key in point.payload["metadata"]:
                             self.assertEqual(chunk[key], point.payload["metadata"][key])
@@ -139,10 +148,27 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(self.db.count(rag.COLLECTION).count, first["chunks"])
         self.assertEqual(len(list((self.root / first["document_id"]).iterdir())), 1)
 
+    def test_large_graph_chunks_share_owner_and_preserve_vector_chunks_on_retry(self):
+        content = ("The original source includes the contract evidence. " * 70).encode()
+        with patch.object(uploads, "get_settings", return_value=Settings(graph_chunk_size=1300)):
+            result = uploads.upload_document("windows.txt", content)
+            points, _ = self.db.scroll(rag.COLLECTION, limit=100)
+            graph_chunks = self.graph.call_args.args[0]
+            self.assertEqual(result["chunks"], len(points))
+            self.assertLess(len(graph_chunks), len(points))
+            self.assertTrue(set(rag.chunk_ids(graph_chunks)).isdisjoint(str(point.id) for point in points))
+            self.assertEqual({chunk.metadata["document_id"] for chunk in graph_chunks}, {result["document_id"]})
+            self.assertTrue(all("#graph-1300-130:" in chunk.metadata["reference"] for chunk in graph_chunks))
+            with patch("app.extraction.sync_extracted_upload", return_value=True) as extract:
+                again = uploads.upload_document("renamed.txt", content, extract_graph=True)
+            self.assertEqual(result["source"], again["source"])
+            self.assertEqual(extract.call_args.args[0], graph_chunks)
+            self.assertEqual(len(self.embeddings.calls), 1)
+
     def test_opt_in_graph_build_changes_an_existing_upload_only_once(self):
         file = {"file": ("notes.txt", TEXT.encode())}
         self.assertEqual(self.client.post("/api/ingest/upload", files=file).status_code, 200)
-        with patch("app.extraction.sync_extracted_upload", side_effect=[RuntimeError("private"), {"changed": True}, {"changed": False}]) as extract:
+        with patch("app.extraction.sync_extracted_upload", side_effect=[RuntimeError("private"), True, False]) as extract:
             failed = self.client.post("/api/ingest/upload", files=file, data={"extract_graph": "true"})
             self.assertEqual(failed.status_code, 502)
             self.assertIn("Retry to build its local graph", failed.json()["detail"])
@@ -167,7 +193,14 @@ class UploadTests(unittest.TestCase):
         self.assertTrue((self.root / result["document_id"] / "notes.txt").is_file())
 
     def test_invalid_empty_and_mislabeled_files_are_rejected_without_embeddings(self):
-        cases = [("run.exe", b"code"), ("empty.txt", b""), ("blank.md", b" \n"), ("binary.txt", b"text\x00binary"), ("wrong.txt", b"\xff"), ("wrong.pdf", b"not PDF"), ("wrong.docx", b"not DOCX"), ("wrong.xlsx", b"not XLSX")]
+        unrelated = BytesIO()
+        with ZipFile(unrelated, "w") as archive:
+            archive.writestr("other.xml", "Not an Office document")
+        cases = [
+            ("run.exe", b"code"), ("empty.txt", b""), ("blank.md", b" \n"), ("binary.txt", b"text\x00binary"),
+            ("wrong.txt", b"\xff"), ("wrong.pdf", b"not PDF"), ("wrong.docx", b"not DOCX"), ("wrong.xlsx", b"not XLSX"),
+            ("wrong-entry.docx", unrelated.getvalue()), ("wrong-entry.xlsx", unrelated.getvalue()),
+        ]
         for name, content in cases:
             with self.subTest(filename=name):
                 response = self.client.post("/api/ingest/upload", files={"file": (name, content)})
@@ -195,8 +228,8 @@ class UploadTests(unittest.TestCase):
         content = ("Longer document content. " * 100).encode()
         rag.ensure_collection(self.db)
         vectors = rag.store(self.db)
-        def fail_after_first_chunk(documents, ids):
-            vectors.add_documents(documents=documents[:1], ids=ids[:1])
+        def fail_after_first_chunk(documents):
+            vectors.add_documents(documents=documents[:1])
             raise RuntimeError("Interrupted")
         interrupted = Mock()
         interrupted.add_documents.side_effect = fail_after_first_chunk
@@ -208,12 +241,15 @@ class UploadTests(unittest.TestCase):
         resumed = Mock(wraps=vectors)
         with patch.object(rag, "store", return_value=resumed):
             result = uploads.upload_document("long.txt", content)
-        added_ids = resumed.add_documents.call_args.kwargs["ids"]
+        added_ids = [document.id for document in resumed.add_documents.call_args.kwargs["documents"]]
         self.assertNotIn(str(existing[0].id), added_ids)
         self.assertEqual(len(added_ids), result["chunks"] - 1)
         self.assertEqual(self.db.count(rag.COLLECTION).count, result["chunks"])
-        self.assertEqual({node_id for node_id, node in self.graph_nodes.items() if node.label == "Chunk"},
-                         {str(point.id) for point in self.db.scroll(rag.COLLECTION)[0]})
+        graph_chunks = [node for node in self.graph_nodes.values() if "chunk" in node]
+        graph_chunks.sort(key=lambda node: node["chunk"])
+        self.assertEqual([node["text"] for node in graph_chunks], rag.text_splitter(1300).split_text(content.decode()))
+        vector_ids = {str(point.id) for point in self.db.scroll(rag.COLLECTION)[0]}
+        self.assertTrue(vector_ids.isdisjoint(node["id"] for node in graph_chunks))
 
     def test_graph_failure_is_visible_and_retry_repairs_it_without_embedding_again(self):
         data = {"file": ("notes.txt", TEXT.encode())}
@@ -251,11 +287,13 @@ class UploadTests(unittest.TestCase):
         points, _ = self.db.scroll(rag.COLLECTION)
         self.assertEqual(len(points), 1)
         self.assertNotEqual(str(points[0].id), obsolete)
-        self.assertEqual(self.graph_nodes[str(points[0].id)].attributes["text"], content.decode())
+        graph_chunk, = [node for node in self.graph_nodes.values() if "chunk" in node]
+        self.assertEqual(graph_chunk["text"], content.decode())
+        self.assertEqual(points[0].payload["page_content"], graph_chunk["text"])
 
     def test_parallel_first_publication_keeps_one_complete_file_and_stable_ids(self):
         barrier = Barrier(2, timeout=5)
-        original = uploads.read_chunks
+        original = uploads.read_pages
         content = TEXT.encode()
 
         def read_chunks(path):
@@ -263,13 +301,16 @@ class UploadTests(unittest.TestCase):
                 barrier.wait()
             return original(path)
 
-        with patch.object(uploads, "read_chunks", side_effect=read_chunks), patch.object(uploads, "sync_points", return_value=(1, 0)) as index:
+        with patch.object(uploads, "read_pages", side_effect=read_chunks), patch.object(uploads, "sync_points", return_value=(1, 0)) as index:
             with ThreadPoolExecutor(max_workers=2) as workers:
                 first = workers.submit(uploads.upload_document, "first.txt", content)
                 second = workers.submit(uploads.upload_document, "second.txt", content)
                 results = [first.result(timeout=10), second.result(timeout=10)]
         self.assertEqual(results[0]["source"], results[1]["source"])
-        self.assertEqual(index.call_args_list[0].args[1], index.call_args_list[1].args[1])
+        for invocation in index.call_args_list:
+            self.assertEqual(invocation.kwargs["document_id"], results[0]["document_id"])
+        self.assertEqual([chunk.id for chunk in index.call_args_list[0].args[0]],
+                         [chunk.id for chunk in index.call_args_list[1].args[0]])
         directory = self.root / results[0]["document_id"]
         self.assertEqual(list(directory.iterdir()), [directory / results[0]["filename"]])
         self.assertEqual((directory / results[0]["filename"]).read_bytes(), content)

@@ -1,9 +1,7 @@
 // Offline formatter fixtures only. They are never saved as benchmark results.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canDownloadReport, evaluationModes, evaluationReport } from "../app/evaluation-report.ts";
-
-const baselineModes = evaluationModes.filter(mode => mode !== "local-graph");
+import { canDownloadReport, comparisonModes, evaluationReport, routingSummary, supplementaryModes } from "../app/evaluation-report.ts";
 
 function summarize(results) {
   let successful = 0, coverage = 0, seconds = 0, incomplete = 0;
@@ -18,7 +16,7 @@ function summarize(results) {
            average_response_time_seconds: successful ? seconds / successful : null, calls: successful ? calls : null };
 }
 
-function fixtures(modes = baselineModes) {
+function fixtures(modes = comparisonModes) {
   const runs = {};
   for (const mode of modes) {
     const results = [];
@@ -32,7 +30,7 @@ function fixtures(modes = baselineModes) {
         required_sources: required, answer: `OFFLINE FORMAT FIXTURE: ${mode} ${id}`, sources,
         source_coverage: found.length / required.length, response_time_seconds: 0.125, error: null,
         status: found.length === required.length ? "complete" : "partial", note: null,
-        calls: { llm: mode === "multi-step" ? 5 : 2, vector_searches: mode === "graph" ? 0 : mode === "multi-step" ? 3 : 1, graph_queries: mode === "graph" ? 2 : 0 } });
+        calls: { llm: mode === "multi-step" ? 5 : 2, vector_searches: mode === "multi-step" ? 3 : 1, graph_queries: mode === "local-graph" ? 2 : 0 } });
     }
     const categories = {};
     for (const category of ["local", "multi-hop", "global"]) categories[category] = summarize(results.filter(item => item.type === category));
@@ -42,16 +40,21 @@ function fixtures(modes = baselineModes) {
   return runs;
 }
 
-test("report requires all three completed modes with the same corpus and questions", () => {
+test("report requires Standard, Local and Global with the same corpus and questions", () => {
   const runs = fixtures();
+  assert.deepEqual(comparisonModes, ["standard", "local-graph", "global-graph"]);
   assert.equal(canDownloadReport(runs), true);
-  for (const mode of baselineModes) {
+  for (const mode of comparisonModes) {
     const missing = { ...runs }; delete missing[mode];
     assert.equal(canDownloadReport(missing), false);
     assert.throws(() => evaluationReport(missing), /Run all three/);
   }
   for (const change of [
+    run => { run.system = "standard"; },
     run => { run.corpus.fingerprint = "different"; },
+    run => { run.corpus.documents++; },
+    run => { run.corpus.chunks++; },
+    run => { run.corpus.top_k = 5; },
     run => { run.results[0].question = "Changed question"; },
     run => { run.results[0].expected_answer = "Changed expected answer"; },
     run => { run.results[0].required_sources = ["other.md"]; },
@@ -59,17 +62,28 @@ test("report requires all three completed modes with the same corpus and questio
     run => { run.completed_at = ""; },
     run => { run.results[1].id = run.results[0].id; },
   ]) {
-    const changed = fixtures(); change(changed.graph);
-    assert.equal(canDownloadReport(changed), false);
+    for (const mode of ["local-graph", "global-graph"]) {
+      const changed = fixtures();
+      change(changed[mode]);
+      assert.equal(canDownloadReport(changed), false);
+    }
   }
+  runs["local-graph"].graph_snapshot = "v1";
+  runs["global-graph"].graph_snapshot = "v2";
+  assert.equal(canDownloadReport(runs), false);
+  runs["global-graph"].graph_snapshot = "v1";
+  assert.equal(canDownloadReport(runs), true);
+  for (const mode of comparisonModes) runs[mode].results[1].id = runs[mode].results[0].id;
+  assert.equal(canDownloadReport(runs), false);
 });
 
 test("Markdown preserves supplied answers, sources, all categories, timings and work", () => {
-  const runs = fixtures();
+  const modes = [...comparisonModes, ...supplementaryModes];
+  const runs = fixtures(modes);
   const report = evaluationReport(runs);
   assert.match(report, /34 synthetic business documents and 158 chunks/);
   assert.match(report, /2\.53%/);
-  for (const mode of baselineModes) {
+  for (const mode of modes) {
     for (const result of runs[mode].results) assert.ok(report.includes(result.answer));
   }
   for (const category of ["Overall", "local", "multi-hop", "global"]) assert.ok(report.includes(`| ${category} |`));
@@ -79,23 +93,24 @@ test("Markdown preserves supplied answers, sources, all categories, timings and 
   assert.match(report, /5 model calls, 3 vector searches/);
   assert.match(report, /Four excerpts can cover at most four of the 6 required documents/);
   assert.match(report, /not answer correctness/);
-  assert.doesNotMatch(report, /semantic accuracy|91\.7%|88\.9%/);
+  assert.doesNotMatch(report, /reviewed facts|\*\*Graph RAG\*\*|semantic accuracy|91\.7%|88\.9%/);
 });
 
-test("unsupported, insufficient and failed runs remain visible without fabricated answers or times", () => {
-  const runs = fixtures();
-  const graph = runs.graph.results[1];
-  Object.assign(graph, { answer: "Unsupported fixture", sources: [], source_coverage: 0, status: "unsupported", note: "Outside the reviewed graph operations." });
+test("missing evidence, intermediate failure and request errors stay distinct", () => {
+  const modes = [...comparisonModes, "multi-step"];
+  const runs = fixtures(modes);
+  const graph = runs["local-graph"].results[1];
+  Object.assign(graph, { answer: "Missing evidence fixture", sources: [], source_coverage: 0, status: "missing", note: "No graph context available." });
   const multi = runs["multi-step"].results[1];
   Object.assign(multi, { answer: "No verified intermediate fixture", status: "insufficient", note: "Extraction could not be verified after one retry." });
   const failed = runs.standard.results[0];
   Object.assign(failed, { answer: null, sources: [], source_coverage: null, error: "Offline service failure fixture", status: "error", calls: null });
-  for (const mode of baselineModes) runs[mode].summary = summarize(runs[mode].results);
+  for (const mode of modes) runs[mode].summary = summarize(runs[mode].results);
   const report = evaluationReport(runs);
   assert.match(report, /> No answer returned\./);
   assert.match(report, /Source coverage: —/);
   assert.match(report, /Error: Offline service failure fixture/);
-  assert.match(report, /Evidence: Question unsupported/);
+  assert.match(report, /Evidence: No usable evidence/);
   assert.match(report, /Evidence: Intermediate evidence unverified/);
   assert.match(report, /Call counts unavailable/);
   assert.match(report, /Extraction could not be verified after one retry/);
@@ -103,8 +118,8 @@ test("unsupported, insufficient and failed runs remain visible without fabricate
 
 test("multiline answers stay quoted and successful evidence does not claim semantic correctness", () => {
   const runs = fixtures();
-  runs.graph.results[0].answer = "First line\n## A heading inside an answer\nLast line";
-  for (const mode of baselineModes) {
+  runs["local-graph"].results[0].answer = "First line\n## A heading inside an answer\nLast line";
+  for (const mode of comparisonModes) {
     Object.assign(runs[mode].results[1], { status: "complete", source_coverage: 1 });
   }
   const report = evaluationReport(runs);
@@ -114,7 +129,7 @@ test("multiline answers stay quoted and successful evidence does not claim seman
 
 test("observations name actual missing documents and keep at most two examples per mode", () => {
   const runs = fixtures();
-  for (const mode of baselineModes) {
+  for (const mode of comparisonModes) {
     const sample = runs[mode].results[1];
     const results = [];
     for (let index = 0; index < 5; index++) {
@@ -127,17 +142,36 @@ test("observations name actual missing documents and keep at most two examples p
   assert.equal(observations.split("\n").filter(line => line.startsWith("- ")).length, 6);
   assert.match(observations, /Missing: fixture\/source-0\.md/);
   assert.match(observations, /Showing 6 examples from 15 evidence gaps/);
-  for (const label of ["Vector Standard", "Vector Multi-step", "Graph RAG"]) assert.ok(observations.includes(label));
+  for (const label of ["Standard RAG", "Local Graph RAG", "Global Graph RAG"]) assert.ok(observations.includes(label));
 });
 
-test("the fourth mode exports its retrieved graph, context limits and measured tokens", () => {
-  const runs = fixtures(evaluationModes);
+test("Auto reports distinguish wrong routes and unavailable decisions from answer errors", () => {
+  const runs = fixtures([...comparisonModes, ...supplementaryModes]);
+  for (const mode of ["local-graph", "global-graph", "auto"]) runs[mode].graph_snapshot = "current";
+  const [first, second] = runs.auto.results;
+  Object.assign(first, { acceptable_modes: ["local-graph"], routed_mode: "local-graph", error: "Graph unavailable" });
+  Object.assign(second, { acceptable_modes: ["global-graph"], routed_mode: "standard", routing: { calls: 1, seconds: 0.29 } });
+  const report = evaluationReport(runs);
+  assert.match(report, /1 correct, 1 incorrect, 0 unavailable · Accuracy 50.0%/);
+  assert.match(report, /Selected Local Graph RAG · Accepted routes Local Graph RAG \(correct\)/);
+  assert.match(report, /Selected Standard RAG · Accepted routes Global Graph RAG \(incorrect\) · Routing 0.29 s, 1 model call/);
+  assert.match(routingSummary([{ acceptable_modes: ["standard"] }]), /0 correct, 0 incorrect, 1 unavailable/);
+  runs.auto.graph_snapshot = "old";
+  runs["multi-step"].corpus.fingerprint = "old";
+  assert.equal(canDownloadReport(runs), true);
+  assert.doesNotMatch(evaluationReport(runs), /OFFLINE FORMAT FIXTURE: (auto|multi-step)/);
+});
+
+test("Local Graph RAG exports its retrieved graph, context limits and measured tokens", () => {
+  const runs = fixtures();
   const run = runs["local-graph"];
+  run.results[1].fallback = "standard";
   Object.assign(run.results[0], {
     subgraph: { nodes: [{ id: "person", label: "Person", name: "Tamás Fekete" }, { id: "bridge", label: "Project", name: "Bridge" }],
       edges: [{ start: "person", kind: "LEADS", end: "bridge" }] },
     retrieval: { anchors: 2, candidate_nodes: 7, candidate_edges: 5, ranked_nodes: 5, ranked_edges: 4,
-      used_nodes: 2, used_edges: 1, context_tokens: 80, top_k_limited: false, token_budget_limited: true },
+      used_nodes: 2, used_edges: 1, context_tokens: 80, top_k_limited: false, token_budget_limited: true,
+      frontier_sizes: [2, 5], edge_limited: true },
     token_usage: { input_tokens: 120, output_tokens: 45, total_tokens: 165 },
   });
   const report = evaluationReport(runs);
@@ -146,6 +180,9 @@ test("the fourth mode exports its retrieved graph, context limits and measured t
   assert.match(report, /Entities found 7, ranked 5, sent 2/);
   assert.match(report, /Links found 5, ranked 4, sent 1 · Context 80 tokens/);
   assert.match(report, /token budget reached/);
+  assert.match(report, /Frontiers 2 → 5/);
+  assert.match(report, /induced edge limit reached/);
+  assert.match(report, /Standard RAG fallback after insufficient graph evidence/);
   assert.match(report, /Tamás Fekete → LEADS → Bridge/);
   run.corpus.fingerprint = "different";
   assert.equal(canDownloadReport(runs), false);

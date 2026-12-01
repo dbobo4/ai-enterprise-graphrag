@@ -1,1080 +1,189 @@
-# Benchmark answers
+# HelioWorks retrieval and extraction results
 
-HelioWorks has 34 synthetic business documents and 170 chunks, split at 650 characters with 65-character overlap. Vector Standard retrieves 4 excerpts per question (2.35% of the chunks). All modes use the same 12 seed-only questions.
+## Current results
 
-- Vector Standard: one vector search, top_k=4.
-- Vector Multi-step: up to three dependent vector searches, with verified extraction and one retry when needed.
-- Graph RAG: validated read templates over reviewed facts, with selected supporting chunks; meeting and email-only facts can be unsupported.
+HelioWorks contains 34 synthetic business documents and 12 fixed Hungarian questions. Q01–Q04 ask about individual facts, Q05–Q08 connect entities across sources and Q09–Q12 ask about the portfolio. Each group has four questions. The comparative evaluations exclude uploads. **Full** requires every material reference fact and support for the answer. **Source coverage** is the mean fraction of expected documents returned per question. Q08, for example, has a supported employment answer in an alternative email and can earn full content credit at 50% source coverage. [Questions, references and expected sources](questions.json) · [Retrieval algorithms](rag_graphrag_architecture.md)
 
-Source coverage measures retrieved expected documents, not answer correctness. Times describe these runs, not a performance guarantee. Model calls include planning, extraction retries and answer generation. Counts cover finished questions, exclude readiness checks and are unavailable for errors. Embedding calls, token usage and monetary cost are not estimated.
+The current **1,300/130 graph profile** uses 74 source passages, 59 entities and 32 verified directed links. Standard and Multi-step still use the same 170 vector passages. The 1300 profile recovers the SafeDesk–Beacon Lab supply link and loses Procurement’s NovaCloud ownership. The stored source quotes and verified relationships belong to this profile alone. The 74 cached extractions reproduced the archived accepted records exactly. Rebuilding the graph reused eight matching entity vectors and embedded 51 changed inputs in one call (1,868 tokens). Leiden at seed 42, resolution 1 and threshold 8 produced 33 root reports including 28 singletons and three child reports. The first build of these 36 reports used 15,218 input and 3,381 output tokens in 57.10 s. [Graph and community statistics](#extraction-on-the-same-34-documents)
 
-## Results
+| Final method | Full / 12 | Source coverage | Fact / 4 · coverage | Multi-hop / 4 · coverage | Portfolio / 4 · coverage | Chat calls | Chat input / output tokens |
+|---|---:|---:|---|---|---|---:|---:|
+| Standard · archived | 5 | 62.5% | 3 · 75% | 2 · 75% | 0 · 37.5% | 12 | 5,671 / 1,141 |
+| Multi-step · archived | 6 | 73.6% | 3 · 100% | 3 · 91.7% | 0 · 29.2% | 46 | 22,762 / 2,419 |
+| Pure Local · cited passage | 5 | 69.4% | 2 · 50% | 3 · 87.5% | 0 · 70.8% | 12 | 27,113 / 1,540 |
+| Local + Standard fallback | 6 | 77.8% | 3 · 75% | 3 · 87.5% | 0 · 70.8% | 14 | 28,024 / 1,706 |
+| Global · 33 root reports | 2 | 58.3% | 1 · 50% | 1 · 75% | 0 · 50% | 406 | 105,348 / 10,088 |
+| Auto · route replay | 6 | 72.2% | 3 · 75% | 3 · 87.5% | 0 · 54.2% | 57 | 27,156 / 2,720 |
 
-| Mode | Category | Finished | Source coverage | Average time |
-|---|---|---:|---:|---:|
-| Vector Standard | Overall | 12/12 | 62.5% | 2.53 s |
-| Vector Standard | local | 4/4 | 75.0% | 2.54 s |
-| Vector Standard | multi-hop | 4/4 | 75.0% | 2.07 s |
-| Vector Standard | global | 4/4 | 37.5% | 2.97 s |
-| Vector Multi-step | Overall | 12/12 | 76.4% | 7.25 s |
-| Vector Multi-step | local | 4/4 | 100.0% | 7.59 s |
-| Vector Multi-step | multi-hop | 4/4 | 91.7% | 8.99 s |
-| Vector Multi-step | global | 4/4 | 37.5% | 5.17 s |
-| Graph RAG | Overall | 12/12 | 91.7% | 5.53 s |
-| Graph RAG | local | 4/4 | 75.0% | 4.80 s |
-| Graph RAG | multi-hop | 4/4 | 100.0% | 4.62 s |
-| Graph RAG | global | 4/4 | 100.0% | 7.17 s |
+**Local evidence control.** The 12 query vectors, 1,300-profile graph, neighbor search, equal score blend and 3,000-token budget were identical. Sending each verified passage once reduced total context from 35,731 to 25,329 tokens. Admitted facts rose from 265 to 490 and admitted source references summed over questions from 113 to 183. The budget excluded facts on 12 questions with full chunks and zero with cited passages. Full answers increased from 4 to 5 in pure Local and from 5 to 6 with fallback. Q05 recovered the complete ClearID → Bridge → Tamás Fekete → HR chain. Q11 lost the Atlas Archive incident cause; Q12 listed all threshold values but contradicted them in its opening. Ten full-context answers matched the saved inputs and retrieval exactly. Q09 and Q12 required new full-context answers. All 12 compact answers and all five triggered Standard fallbacks across both conditions were measured fresh. Q04 recovered the 35-minute rehearsal duration in both conditions. Q02 remained unanswered.
 
-Averages include finished questions, including incomplete retrieval; errors are listed below.
+**Replayed controls.** All 12 stored query vectors reproduced the Standard source order, text and snippets on the live seed vector index. All 75 archived Multi-step source references still resolved. The unchanged routing prompt previously chose an acceptable route on 9/12 (75%). Q09 → Standard, Q10 → Local and Q12 → Standard fell outside the presets; all three allowed only Global. The 12 archived routing calls used 1,771 input and 144 output tokens. Auto figures combine these decisions with the answer actually measured for the selected mode.
 
-Vector Standard — completed 2026-11-18T01:08:35.955600+00:00; 12 model calls, 12 vector searches.
+**Where Global loses information.** The source policies contain the 30/5-day access deadlines (Q02), annual/quarterly supplier reviews and both retention periods (Q12). The meeting record gives the 35-minute October rehearsal (Q04). Extraction retained the policies, approvers and meeting, but the verified report inputs omitted these requested values. All 33 root reports reached Map, with no report-input truncation. For Q02 and Q12 all 33 raw scores were exactly zero. Q04 had 32 zeros and a score of 90 for a different event, the 42-minute September outage. Reduce repeated that wrong duration. Q01 and Q06 were the two complete Global answers. In Q08 the answer contradicted itself even with full expected-document coverage.
 
-Vector Multi-step — completed 2026-11-18T01:09:57.582588+00:00; 45 model calls, 20 vector searches.
+A controlled Map instruction asking for the same event and subject changed Q04 to a justified abstention. Across all 12 questions it also lost supported project rows on Q09, returned an off-target closure rule on Q12 and reduced document coverage from 58.3% to 55.6%. Both runs had 2/12 full answers and 406 logical calls. The control used 115,293/9,931 input/output tokens, with five pilot Maps replayed. Production keeps the original Map instruction and static selection. [Access policy](../data/seed/policies/access.md) · [Atlas meeting](../data/seed/meetings/atlas-operations.md) · [Supplier reviews](../data/seed/policies/vendors.md) · [Retention](../data/seed/policies/data.md)
 
-Graph RAG — completed 2026-11-18T01:11:38.611482+00:00; 23 model calls, 22 graph queries.
+**Feedback #3 at 2,600/260.** Strict full answers / document coverage for pure Local, Local with fallback, Global and derived Auto were 5/55.6%, 5/63.9%, 2/54.2% and 6/68.1%. The respective chat costs were 12 calls (37,513/1,601 tokens), 15 (38,959/1,856), 429 (112,596/10,433) and 60 (33,040/2,491). Full answers by category were 2/3/0, 2/3/0, 1/1/0 and 3/3/0. Of 420 requested Maps, Q02, Q04 and Q12 had no usable positive answer. Nine questions reached Reduce. The archive records usable counts and final answers; it cannot establish every historical raw Map score. Comparing wall times across concurrent and checkpointed runs would confound retrieval and provider latency.
 
-## Answers
+## Previous Part 4 comparison
 
-### Q01 · local — Ki vezeti a Project Atlas Archive programot, és melyik napra tervezik az indulását?
+The Part 4 baseline below used the same graph snapshot and `gpt-6-luna` with reasoning effort `none`. Standard retrieved four passages per question. Local used four anchors, three hops and a 3,000-token context. Global used the 34 level-0 reports and a 3,200-token Reduce context. All 36 requests finished. Each category cell gives **full answers / 4 · source coverage**.
 
-Expected answer:
+| Part 4 method | Full / 12 | Coverage | Fact lookup | Multi-hop | Portfolio | LLM calls | Chat input / output tokens |
+|---|---:|---:|---|---|---|---:|---:|
+| Standard | 5 | 62.5% | 3 · 75.0% | 2 · 75.0% | 0 · 37.5% | 12 | 5,671 / 1,141 |
+| Pure Local | 6 | 66.7% | 2 · 50.0% | 4 · 87.5% | 0 · 62.5% | 12 | 30,205 / 1,571 |
+| Global | 3 | 69.4% | 1 · 75.0% | 1 · 58.3% | 1 · 75.0% | 418 | 105,494 / 10,651 |
 
-> Nóra Váradi; 2027-02-12.
+Local answered all four relationship questions fully. Global found the broadest set of required sources, yet omitted an assignment on Q10 even with all six vendor documents cited. On Q02 it correctly gave the 30-day approval and five-day renewal deadlines. On Q04 it lacked the rehearsal duration, and on Q09 all 34 Maps scored zero. The Global total comprises 408 Maps and ten Reduces. The Standard, Local and Global mean wall times were 12.78, 4.58 and 26.86 s under their respective concurrent benchmark schedules. The matched single-request timing is given below.
 
-Relevant sources: projects/atlas-archive.md.
+## Feedback #3 · Chunk size and local search
 
-**Vector Standard**
+### Extraction on the same 34 documents
 
-> A Project Atlas Archive programot Nóra Váradi vezeti, a tervezett indulás napja 2027. február 12. [Source: projects/atlas-archive.md#0]
+The same splitter, model, guided schema, prompt, output limit (4,000 tokens), validator and deduplication ran at three sizes. Overlap changed with size. Seed text supplied 11,393 tokens across each split. At 2,600 characters, 28 documents fit in a single passage. The 650 baseline replays 170 archived responses. At 1,300 and 2,600, 15 and 6 requests respectively had identical wire inputs to archived requests. The 59 fresh calls for 1,300 include the separately timed pilot, which the batch reused. All 74 and 40 chunks completed, with no truncated reply. Source review checked every unique directed relationship against the original document.
 
-Retrieved sources: projects/atlas-archive.md#0, projects/atlas.md#0, vendors/dataloom.md#0, meetings/atlas-operations.md#0.
+| Size / overlap (characters) | Chunks | Accepted entity / edge occurrences | Rejected records | Unique entities / directed edges | Source-supported edges | No-edge chunks | Isolated entities | Components | Directed density |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 650 / 65 | 170 | 154 / 36 | 2 | 60 / 31 | 31/31 | 141 (82.9%) | 29 (48.3%) | 30 | .00876 |
+| 1,300 / 130 | 74 | 152 / 36 | 0 | 59 / 32 | 32/32 | 49 (66.2%) | 28 (47.5%) | 29 | .00935 |
+| 2,600 / 260 | 40 | 141 / 39 | 2 | 62 / 34 | 34/34 | 13 (32.5%) | 29 (46.8%) | 30 | .00899 |
 
-Source coverage: 100.0% · Time: 2.09 s · Evidence: Expected sources found · 1 model calls, 1 vector searches.
+| Size | Fresh paid calls | Fresh input / output tokens | Logical input / output with replay | Estimated fresh / full cost | Batch wall / summed recorded API time | Peak reply |
+|---|---:|---:|---:|---:|---|---:|
+| 650 | 0 | 0 / 0 | 92,143 / 33,661 | $0 / $0.02604 | Archived / 472.43 s | 889 |
+| 1,300 | 59 | 38,331 / 26,239 | 46,425 / 28,924 | $0.01695 / $0.01910 | 41.23 s excluding pilot / 286.99 s | 972 |
+| 2,600 | 34 | 27,025 / 22,187 | 30,325 / 23,299 | $0.01380 / $0.01468 | 34.73 s / 207.30 s | 1,072 |
 
-**Vector Multi-step**
+Leiden used the same undirected unit-weight projection, seed 42, resolution 1 and threshold 8. The degree column counts entities at degrees **0 / 1 / 2 / 3 / 4 / 5**. Density above uses directed edges over all possible ordered pairs. Modularity below describes a partition of each particular graph.
 
-> A Project Atlas Archive programot Nóra Váradi vezeti, és a tervezett indulása 2027. február 12. [Source: projects/atlas-archive.md#0]
+| Size | Degree frequencies | Non-singleton level-0 sizes | Level 0 / child communities | Complete fine cut | Modularity root / fine |
+|---|---|---|---:|---:|---|
+| 650 | 29 / 13 / 10 / 4 / 3 / 1 | 5, 6, 6, 6, 8 | 34 / 3 | 36 | .633195 / .607700 |
+| 1,300 | 28 / 11 / 12 / 4 / 3 / 1 | 5, 6, 6, 6, 8 | 33 / 3 | 35 | .607422 / .585938 |
+| 2,600 | 29 / 13 / 11 / 4 / 4 / 1 | 4, 5, 6, 6, 6, 6 | 35 / 0 | 35 | .622405 / same cut |
 
-Retrieved sources: projects/atlas-archive.md#0, projects/atlas.md#0, vendors/dataloom.md#0, vendors/safedesk.md#0, people/roles.md#3, people/roles.md#0.
+At 1,300, Q10 gained both GreenWire's Bridge North assignment and SafeDesk's Beacon Lab assignment, while Procurement's NovaCloud contract ownership disappeared. At 2,600, GreenWire remained, NovaCloud ownership returned, and the Beacon switch incident and Beacon Lab sandbox loop gained `AFFECTS` links relevant to Q11. SafeDesk's Beacon Lab assignment was lost again. Both larger profiles used a longer name for the same October Bridge onboarding incident. The six similar project names and the two ClearID vendors stayed distinct. The same ClearID name can still appear separately as a Company and a Vendor. The added facts were already present within individual 650-character passages. More literal quotes and different model decisions account for specific recoveries, so this run cannot isolate an effect of crossing a text boundary. [GreenWire](../data/seed/vendors/greenwire.md) · [SafeDesk](../data/seed/vendors/safedesk.md) · [NovaCloud](../data/seed/vendors/novacloud.md) · [Beacon incident](../data/seed/incidents/beacon.md) · [Beacon Lab incident](../data/seed/incidents/beacon-lab.md)
 
-Source coverage: 100.0% · Time: 8.61 s · Evidence: Expected sources found · 5 model calls, 2 vector searches.
+### Traversal and score controls
 
-**Graph RAG**
+At 650/65, all 12 questions reused identical measured question vectors across conditions. Relative to the staged traversal, retaining parent propagation while selecting unique unvisited neighbors and reading induced edges changed three contexts. Q02, Q07 and Q11 gained one used edge each. Changing only the score reordered all 12 contexts without changing required-document coverage. On all 12 questions the largest frontiers at hops 0–3 had 4, 7, 9 and 7 nodes. Neither the per-parent limit nor either graph cap was reached. Probing all 60 entity vectors also left the caps untouched. The Neo4j 5.26 index and direct neighbor score differed by at most 0.00185 over 48 actual anchor matches. An orthogonal control vector scored 0.5. These checks use the original seed graph.
 
-> A Project Atlas Archive programot Nóra Váradi vezeti, és az indulását 2027. február 12-re tervezik. [Source: projects/atlas-archive.md#0]
+The three scores were run on exactly the same graph for each size. Each cell below gives **strictly full answers / 12 · required-document coverage**. Full credit on Q05–Q08 requires the explicit reference chain. For example, “Operations” alone gives the requested department on Q08 but omits the named leader. The fourth column reuses the actual combined answer and searches Standard only after an evidence refusal.
 
-Retrieved sources: projects/atlas-archive.md#0.
+| Graph split | A · parent propagation | B · semantic | C · equal blend | C + fallback | Fallback activated | C mean context / budget exclusions |
+|---|---|---|---|---|---|---|
+| 650 / 65 | 4 · 66.7% | 5 · 66.7% | 3 · 66.7% | 4 · 75.0% | Q02, Q04 | 2,426 tokens / 2 questions |
+| 1,300 / 130 | 4 · 59.7% | 5 · 58.3% | 4 · 61.1% | 4 · 66.7% | Q02, Q04, Q05, Q09 | 2,978 tokens / 12 questions |
+| 2,600 / 260 | 4 · 51.4% | 4 · 55.6% | 5 · 55.6% | 5 · 63.9% | Q02, Q04, Q10 | 2,977 tokens / 12 questions |
 
-Source coverage: 100.0% · Time: 7.10 s · Evidence: Expected sources found · 2 model calls, 2 graph queries.
+Every pure condition fully answered two of four lookup questions and none of four portfolio questions. For the equal blend, fully supported multi-hop chains increased from 1/4 to 2/4 to 3/4 with increasing chunk size. At 2,600, C recovered both ClearID → Bridge → Tamás Fekete → HR (Q05) and DataLoom → Atlas Archive → Nóra Váradi (Q06). On Q11 it identified four incident causes, still missing the two Bridge incidents. On Q12 it produced unrelated contract deadlines and wrongly generalized that the corpus lacked a general retention duration. Q10 at 650 also produced an unsupported hardware-supplier absence claim under B and C. Larger chunks offer more evidence per passage but buy fewer distinct sources within a fixed token budget. Both larger profiles exhausted the context budget on all 12 questions, with maximum frontiers of 9 and 11. Neither profile reached any neighbor, node or edge cap. This corpus provides no reason to introduce beam search.
 
-### Q02 · local — Hány napra engedélyezhető először egy ideiglenes külsős fiók, és mennyivel a lejárat előtt kell kérni a megújítását?
+Across profiles, fallback left Q02 unanswered. On Q04 it recovered the correct 35-minute duration each time. At 650 the answer also gave the start/end events and reconciliation exclusion. At both larger sizes it omitted those details. At 1,300 it recovered three of six projects on Q09. No previously substantive combined answer was replaced. For the 650, 1,300 and 2,600 combined trials respectively, Standard fallback added **2 / 4 / 3** searches and answer calls, **911/149 · 1,933/304 · 1,446/255** chat input/output tokens, and approximately **21.5 / 41.7 / 31.1 s** summed request time. These times include the actual vector fallback, with observed provider and database latency. Every local-only comparison reused the same 12 real question vectors. The 84 label-index searches per condition ran as 12 batched anchor queries. The 72 retrieval queries also include three hop queries, the induced-edge read and the proof read per question.
 
-Expected answer:
+**Feedback #3 decision at the time.** Use 2,600/260 for GraphRAG and the equal blend for newly discovered nodes. It retained 34 source-supported directed links, including two newly connected incidents, at the lowest full extraction token cost among the three profiles. Under the same new traversal and score it fully answered two more questions than 650/65. Its 5/12 remained below the earlier Part 4 Local answer audit (6/12), and its 55.6% pure Local document coverage was lower than the new 650 control (66.7%). The fixed 3,000-token context is a material constraint with longer evidence units. The 1,300 profile recovered SafeDesk’s Beacon Lab assignment but lost Procurement’s NovaCloud contract ownership and gave fewer full combined answers. A single generation per condition on 12 fixed questions leaves the ranking uncertain.
 
-> Legfeljebb 30 napra; a megújítási kérelmet 5 nappal a lejárat előtt kell benyújtani.
+At 2,600 the graph has 35 level-0 communities and no finer split at threshold 8. Four communities tie at six members. One connects Atlas, its lead Nóra Varga, IT, the temporary-accounts policy, SafeDesk and the September API outage. The baseline's largest Operations community had eight members. The 35 new reports required **35 calls, 13,284 input and 3,119 output tokens, 50.95 s**. They cover all 62 entities. Level 0 sends 35 reports to Map per query, compared with 34 in Part 4. For ten seed-like new documents, the same proportional estimate gives about 50 vector chunks (3,374 embedding input tokens) and 12 graph chunks (8,919/6,853 extraction input/output tokens). Entity embedding scenarios range from full reuse to about 18 unique or 42 occurrence-equivalent texts (606–685 tokens). Report scenarios cover full reuse, all 35 existing reports changing, or about 45 reports if graph size grows proportionally. These are projections from 34 documents. Independent uploads have separate graph scopes.
 
-Relevant sources: policies/access.md.
+## Earlier measurements
 
-**Vector Standard**
+The reviewed-graph rows describe the historical hand-built graph. For the November 27 and 28 runs, the completeness column gives full answers out of four on **fact / multi-hop / portfolio** questions. All times are observed means across finished requests.
 
-> A rendelkezésre álló források nem tartalmaznak információt az ideiglenes külsős fiók első engedélyezési időtartamáról vagy a megújítás kérésének határidejéről.
+| Run | Method | Finished | Coverage, overall | Coverage by category, % | Full by category | Time |
+|---|---|---:|---:|---|---|---:|
+| Nov 18 | Standard | 12/12 | 62.5% | 75 / 75 / 37.5 | — | 2.53 s |
+| | Multi-step | 12/12 | 76.4% | 100 / 91.7 / 37.5 | — | 7.25 s |
+| | Reviewed graph | 12/12 | 91.7% | 75 / 100 / 100 | — | 5.53 s |
+| Nov 27 | Standard | 12/12 | 62.5% | 75 / 75 / 37.5 | 2 / 2 / 0 | 3.12 s |
+| | Multi-step | 11/12 | 74.2% | 100 on 3 finished / 91.7 / 37.5 | 3 / 2 / 0 | 6.37 s |
+| | Reviewed graph | 12/12 | 91.7% | 75 / 100 / 100 | 3 / 3 / 3 | 4.64 s |
+| | Pure Local | 12/12 | 66.7% | 50 / 87.5 / 62.5 | 2 / 4 / 0 | 2.75 s |
+| Nov 28, Compose | Standard | 12/12 | 62.5% | 75 / 75 / 37.5 | 3 / 2 / 0 | 2.37 s |
+| | Multi-step | 12/12 | 70.8% | 100 / 66.7 / 45.8 | 3 / 2 / 0 | 5.18 s |
+| | Reviewed graph | 12/12 | 91.7% | 75 / 100 / 100 | 3 / 2 / 3 | 4.12 s |
+| | Pure Local | 12/12 | 66.7% | 50 / 87.5 / 62.5 | 2 / 3 / 0 | 2.28 s |
 
-Retrieved sources: vendors/novacloud.md#2, projects/beacon.md#0, projects/atlas.md#3, projects/atlas.md#4.
+- **Missing evidence.** Multi-step Q02 had a structured-output error on Nov 27. On Nov 28 it returned insufficient evidence after four model calls and two vector searches despite retrieving the access policy. Both vector modes answered Q04's 35-minute rollback question fully on Nov 28. Pure Local abstained on both.
+- **Source support.** On Nov 28 Standard incorrectly presented 24 months as the only retention period on Q12. The reviewed graph omitted the 12-month training-material rule even with full source coverage. On Q05 Local retrieved the three expected links but left ClearID's assignment implicit. All returned references in this Compose pass matched actual seed passages.
+- **Context limits.** In the separate fixed-query-vector control, pure Local coverage was 75.0% at 4 anchors / 3,000 tokens, 79.2% at 8 / 3,000 and 77.8% at 4 / 6,000. The context cap excluded entries on 2, 11 and 0 of 12 questions respectively. The larger budget restored GreenWire and SafeDesk evidence on Q10. Adding anchors displaced a desired supplier source on the same question.
 
-Source coverage: 0.0% · Time: 2.61 s · Evidence: Some expected sources missing · 1 model calls, 1 vector searches.
+### Extraction and evidence at 650 / 65 characters
 
-Note: Some expected source documents were not retrieved.
+The 170 original chunks hold 11,393 text tokens. The guided `gpt-6-luna` run used 170 calls, 92,143 input and 33,661 output tokens, and 472.43 cumulative API seconds (estimated $0.02604 uncached). It accepted 154 entity mentions and 36 relationship occurrences. Of 38 proposed relationships, two failed exact-quote validation. There were no malformed replies or invalid types. In 141 chunks there was no accepted relationship. An accepted literal quote can still support a different claim than the extracted one.
 
-**Vector Multi-step**
+| Graph state | Nodes | Directed links | Largest component | Isolated nodes | Distinct entity / link proofs |
+|---|---:|---:|---:|---:|---:|
+| Occurrences | 154 | 36 | 6 | 87 | 154 / 36 |
+| Deduplicated | 60 | 31 | 31 | 29 | 154 / 36 |
 
-> Nincs elegendő információ a korpuszban.
+The GreenWire and SafeDesk supplier extractions each paraphrased a coordinated sentence, losing one real project assignment at quote validation. The Atlas Archive incident mentioned both the incident and the project, yet the model omitted their `AFFECTS` link. Some policy and meeting facts lie outside the seven business relationship types entirely. Finance had evidence in 19 chunks after merging, while ClearID and ClearID Audit remained distinct.
 
-Retrieved sources: vendors/clearid.md#0, policies/access.md#0, projects/beacon-lab.md#0, projects/bridge.md#0, projects/beacon.md#0, vendors/greenwire.md#3, projects/beacon.md#5, vendors/novacloud.md#2.
-
-Source coverage: 100.0% · Time: 7.15 s · Evidence: Intermediate evidence unverified · 4 model calls, 2 vector searches.
-
-Note: A search step returned no evidence or its extracted answer could not be verified after one retry.
-
-**Graph RAG**
-
-> Egy ideiglenes külsős fiók kezdetben legfeljebb 30 napra engedélyezhető. A megújítást a lejárat előtt 5 nappal kell kérni. [Source: policies/access.md#0]
-
-Retrieved sources: policies/access.md#0.
-
-Source coverage: 100.0% · Time: 4.21 s · Evidence: Expected sources found · 2 model calls, 2 graph queries.
-
-### Q03 · local — Mi okozta a Project Bridge 2026. október 9-i onboarding elakadását, és hány jelentkezést érintett?
-
-Expected answer:
-
-> A külső személyazonosság-ellenőrző szolgáltatás ismételt időtúllépése; 18 jelentkezést érintett.
-
-Relevant sources: incidents/bridge.md.
-
-**Vector Standard**
-
-> Az elakadást a külső személyazonosság-ellenőrző szolgáltatás ismétlődő időtúllépései okozták; 18 jelentkezést érintett. [Source: incidents/bridge.md#0]
-
-Retrieved sources: incidents/bridge.md#0, projects/bridge.md#0, projects/bridge-north.md#0, vendors/clearid.md#0.
-
-Source coverage: 100.0% · Time: 3.11 s · Evidence: Expected sources found · 1 model calls, 1 vector searches.
-
-**Vector Multi-step**
-
-> Az elakadást a külső személyazonosság-ellenőrző szolgáltatás ismétlődő időtúllépései okozták, és 18 jelentkezést érintett. [Source: incidents/bridge.md#0]
-
-Retrieved sources: incidents/bridge.md#0, projects/bridge.md#0, projects/bridge-north.md#0, incidents/bridge-north.md#0, projects/bridge.md#6, vendors/clearid.md#1, incidents/bridge.md#2.
-
-Source coverage: 100.0% · Time: 8.25 s · Evidence: Expected sources found · 4 model calls, 2 vector searches.
-
-**Graph RAG**
-
-> Az elakadást a külső személyazonosság-ellenőrző szolgáltatás ismétlődő időtúllépései okozták, és 18 jelentkezést érintett. [Source: incidents/bridge.md#0]
-
-Retrieved sources: incidents/bridge.md#0.
-
-Source coverage: 100.0% · Time: 4.42 s · Evidence: Expected sources found · 2 model calls, 2 graph queries.
-
-### Q04 · local — Mennyi időt engedélyeztek a Project Atlas visszaállítására a 2026. október 22-i üzemeltetési próbán?
-
-Expected answer:
-
-> 35 percet, a visszaállítás elrendelésétől az első új kérés elfogadásáig; az utólagos egyeztetés ezen kívül esik.
-
-Relevant sources: meetings/atlas-operations.md.
-
-**Vector Standard**
-
-> 35 percet engedélyeztek a visszaállításra. [Source: meetings/atlas-operations.md#0]
-
-Retrieved sources: projects/atlas-archive.md#0, projects/atlas.md#0, meetings/atlas-operations.md#0, vendors/dataloom.md#0.
-
-Source coverage: 100.0% · Time: 2.34 s · Evidence: Expected sources found · 1 model calls, 1 vector searches.
-
-**Vector Multi-step**
-
-> 35 percet engedélyeztek a visszaállításra. [Source: meetings/atlas-operations.md#0]
-
-Retrieved sources: projects/atlas.md#0, projects/atlas-archive.md#0, meetings/atlas-operations.md#0, vendors/dataloom.md#0.
-
-Source coverage: 100.0% · Time: 6.34 s · Evidence: Expected sources found · 3 model calls, 1 vector searches.
-
-**Graph RAG**
-
-> A gráfos keresés ezt a kérdést még nem támogatja. Projektekre, vezetőikre, részlegekre, beszállítókra, incidensekre és az ideiglenes fiókokra lehet rákérdezni.
-
-Retrieved sources: none.
-
-Source coverage: 0.0% · Time: 3.47 s · Evidence: Question unsupported · 1 model calls.
-
-Note: The question is outside the reviewed graph operations.
-
-### Q05 · multi-hop — Melyik részlegen dolgozik a ClearID Kft. által támogatott projekt vezetője?
-
-Expected answer:
-
-> HR: a ClearID Kft. a Project Bridge szolgáltatója, a projektet Tamás Fekete vezeti, aki a HR-en dolgozik.
-
-Relevant sources: vendors/clearid.md, projects/bridge.md, people/roles.md.
-
-**Vector Standard**
-
-> A források nem azonosítják a ClearID Kft. által támogatott projekt vezetőjét, ezért nem állapítható meg, melyik részlegen dolgozik. [Source: vendors/clearid.md#0]
-
-Retrieved sources: vendors/clearid.md#0, vendors/clearid-audit.md#0, people/roles.md#3, people/roles.md#4.
-
-Source coverage: 66.7% · Time: 1.98 s · Evidence: Some expected sources missing · 1 model calls, 1 vector searches.
-
-Note: Some expected source documents were not retrieved.
-
-**Vector Multi-step**
-
-> A ClearID Kft. a Project Bridge-et támogatja, amelynek vezetője Tamás Fekete. Ő a HR részlegen dolgozik. [Source: vendors/clearid.md#0] [Source: people/roles.md#1]
-
-Retrieved sources: vendors/clearid.md#0, vendors/clearid-audit.md#0, company.md#0, projects/atlas.md#0, projects/bridge.md#0, projects/bridge-north.md#0, vendors/greenwire.md#0, projects/beacon.md#0, people/roles.md#1, people/roles.md#4, people/roles.md#3, people/roles.md#0.
-
-Source coverage: 100.0% · Time: 11.35 s · Evidence: Expected sources found · 5 model calls, 3 vector searches.
-
-**Graph RAG**
-
-> A projekt vezetője a HR-részlegen dolgozik. [Source: people/roles.md#1]
-
-Retrieved sources: people/roles.md#1, projects/bridge.md#0, vendors/clearid.md#0.
-
-Source coverage: 100.0% · Time: 4.11 s · Evidence: Expected sources found · 2 model calls, 2 graph queries.
-
-### Q06 · multi-hop — Ki vezeti a DataLoom adattárolási szolgáltatását használó projektet?
-
-Expected answer:
-
-> Nóra Váradi vezeti a Project Atlas Archive programot, amelyhez a DataLoom Zrt. archívumtárolást biztosít.
-
-Relevant sources: vendors/dataloom.md, projects/atlas-archive.md.
-
-**Vector Standard**
-
-> Az archív tárolást használó projektet Nóra Váradi vezeti. [Forrás: projects/atlas-archive.md#0]
-
-Retrieved sources: vendors/dataloom.md#0, projects/atlas-archive.md#0, projects/atlas.md#0, people/roles.md#3.
-
-Source coverage: 100.0% · Time: 2.38 s · Evidence: Expected sources found · 1 model calls, 1 vector searches.
-
-**Vector Multi-step**
-
-> Nincs elegendő információ a korpuszban.
-
-Retrieved sources: vendors/dataloom.md#0, projects/atlas-archive.md#0, projects/beacon-lab.md#0, projects/atlas-archive.md#6.
-
-Source coverage: 100.0% · Time: 5.93 s · Evidence: Intermediate evidence unverified · 3 model calls, 1 vector searches.
-
-Note: A search step returned no evidence or its extracted answer could not be verified after one retry.
-
-**Graph RAG**
-
-> A DataLoom adattárolási szolgáltatását használó projektet Nóra Váradi vezeti. [Source: projects/atlas-archive.md#0; vendors/dataloom.md#0]
-
-Retrieved sources: projects/atlas-archive.md#0, vendors/dataloom.md#0.
-
-Source coverage: 100.0% · Time: 4.96 s · Evidence: Expected sources found · 2 model calls, 2 graph queries.
-
-### Q07 · multi-hop — Mely beszállítók szolgáltatásait használja a 2026. szeptember 18-i API-incidens projektje, és mi a feladatuk?
-
-Expected answer:
-
-> A Project Atlas a NovaCloud Ltd. menedzselt API gateway hostingját és a SafeDesk Kft. riasztásfigyelését használja. A kapcsolat nem jelenti a beszállítók hibáztatását.
-
-Relevant sources: incidents/atlas.md, vendors/novacloud.md, vendors/safedesk.md.
-
-**Vector Standard**
-
-> A források nem neveznek meg beszállítókat, ezért nem áll rendelkezésre elég információ annak megállapításához, hogy mely beszállítók szolgáltatásait használja a projekt, vagy mi a feladatuk. A beszámoló csak azt írja, hogy a 2026. szeptember 18-i Atlas API-incidenst egy telepítéskor bevezetett hibás átjáró-útválasztási szabály okozta. [Source: incidents/atlas.md#0]
-
-Retrieved sources: projects/atlas.md#0, incidents/atlas.md#0, projects/atlas-archive.md#0, projects/beacon.md#0.
-
-Source coverage: 33.3% · Time: 2.39 s · Evidence: Some expected sources missing · 1 model calls, 1 vector searches.
-
-Note: Some expected source documents were not retrieved.
-
-**Vector Multi-step**
-
-> Nincs elegendő információ a korpuszban.
-
-Retrieved sources: incidents/atlas.md#0, projects/atlas.md#0, projects/beacon.md#0, incidents/bridge.md#0, projects/atlas-archive.md#0, vendors/dataloom.md#0, vendors/safedesk.md#0.
-
-Source coverage: 66.7% · Time: 10.65 s · Evidence: Intermediate evidence unverified · 4 model calls, 2 vector searches.
-
-Note: A search step returned no evidence or its extracted answer could not be verified after one retry.
-
-**Graph RAG**
-
-> A 2026. szeptember 18-i API-incidens a Project Atlas projektet érintette. A projekt a NovaCloud Ltd. felügyelt API-átjáró-tárhelyszolgáltatását használja, amely az átjárókörnyezetet, a tanúsítványok karbantartását és a telepítési időszakokban elérhető eszkalációs útvonalat biztosítja. [Source: incidents/atlas.md#0] [Source: vendors/novacloud.md#0]
->
-> A Project Atlas a SafeDesk Kft. riasztásfigyelő szolgáltatását is igénybe veszi; a forrás a feladatát riasztásfigyelésként nevezi meg. [Source: vendors/safedesk.md#0]
-
-Retrieved sources: incidents/atlas.md#0, vendors/novacloud.md#0, vendors/safedesk.md#0.
-
-Source coverage: 100.0% · Time: 6.18 s · Evidence: Expected sources found · 2 model calls, 2 graph queries.
-
-### Q08 · multi-hop — Melyik részlegen dolgozik a Project Atlas Archive vezetője?
-
-Expected answer:
-
-> Operations; a vezető Nóra Váradi.
-
-Relevant sources: projects/atlas-archive.md, people/roles.md.
-
-**Vector Standard**
-
-> A Project Atlas Archive vezetője, Nóra Váradi az Operations részlegen dolgozik. [Source: people/roles.md#3]
-
-Retrieved sources: projects/atlas-archive.md#0, projects/atlas.md#0, vendors/dataloom.md#0, people/roles.md#3.
-
-Source coverage: 100.0% · Time: 1.55 s · Evidence: Expected sources found · 1 model calls, 1 vector searches.
-
-**Vector Multi-step**
-
-> A Project Atlas Archive vezetője, Nóra Váradi az Operations részlegen dolgozik. [Source: people/roles.md#3]
-
-Retrieved sources: projects/atlas-archive.md#0, projects/atlas.md#0, vendors/dataloom.md#0, incidents/atlas.md#0, people/roles.md#3, people/roles.md#0, people/roles.md#4, emails/atlas-window.md#0.
-
-Source coverage: 100.0% · Time: 8.04 s · Evidence: Expected sources found · 4 model calls, 2 vector searches.
-
-**Graph RAG**
-
-> A Project Atlas Archive vezetője, Nóra Váradi az Operations részlegen dolgozik. [Source: people/roles.md#3]
-
-Retrieved sources: people/roles.md#3, projects/atlas-archive.md#0.
-
-Source coverage: 100.0% · Time: 3.23 s · Evidence: Expected sources found · 2 model calls, 2 graph queries.
-
-### Q09 · global — Sorold fel a jóváhagyott projekteket a vezetőjükkel és a tervezett indulási dátumukkal!
-
-Expected answer:
-
-> Atlas — Nóra Varga, 2026-11-15; Atlas Archive — Nóra Váradi, 2027-02-12; Beacon — Réka Kiss, 2027-01-20; Beacon Lab — Péter Varga, 2026-12-15; Bridge — Tamás Fekete, 2026-12-01; Bridge North — Miklós Fekete, 2027-01-11.
-
-Relevant sources: projects/atlas.md, projects/atlas-archive.md, projects/beacon.md, projects/beacon-lab.md, projects/bridge.md, projects/bridge-north.md.
-
-**Vector Standard**
-
-> - **Project Atlas** — vezetője Nóra Varga; tervezett indulás: **2026. november 15.** [Source: projects/atlas.md#0]
-> - **Project Beacon** — vezetője Réka Kiss; tervezett indulás: **2027. január 20.** [Source: projects/beacon.md#0]
-> - **Project Atlas Archive** — vezetője Nóra Váradi; tervezett indulás: **2027. február 12.** [Source: projects/atlas-archive.md#0]
->
-> A források a projekteket nem nevezik kifejezetten „jóváhagyottnak”, ezért erről nem áll rendelkezésre elegendő információ.
-
-Retrieved sources: projects/beacon.md#0, projects/atlas.md#0, people/roles.md#3, projects/atlas-archive.md#0.
-
-Source coverage: 50.0% · Time: 2.53 s · Evidence: Some expected sources missing · 1 model calls, 1 vector searches.
-
-Note: Some expected source documents were not retrieved.
-
-**Vector Multi-step**
-
-> Nincs elegendő információ a korpuszban.
-
-Retrieved sources: projects/beacon.md#0, projects/atlas-archive.md#0, people/roles.md#3, projects/atlas.md#0.
-
-Source coverage: 50.0% · Time: 5.40 s · Evidence: Intermediate evidence unverified · 3 model calls, 1 vector searches.
-
-Note: A search step returned no evidence or its extracted answer could not be verified after one retry.
-
-**Graph RAG**
-
-> A forrásokban szereplő projektek, vezetőik és tervezett indulási dátumaik:
->
-> | Projekt | Vezető | Tervezett indulás |
-> |---|---|---|
-> | Project Atlas | Nóra Varga | 2026-11-15 [Source: projects/atlas.md#0] |
-> | Project Atlas Archive | Nóra Váradi | 2027-02-12 [Source: projects/atlas-archive.md#0] |
-> | Project Beacon | Réka Kiss | 2027-01-20 [Source: projects/beacon.md#0] |
-> | Project Beacon Lab | Péter Varga | 2026-12-15 [Source: projects/beacon-lab.md#0] |
-> | Project Bridge | Tamás Fekete | 2026-12-01 [Source: projects/bridge.md#0] |
-> | Project Bridge North | Miklós Fekete | 2027-01-11 [Source: projects/bridge-north.md#0] |
->
-> A források nem jelölik meg kifejezetten, hogy mely projektek „jóváhagyottak”, ezért ezt a szűrést nem lehet megbízhatóan elvégezni.
-
-Retrieved sources: projects/atlas-archive.md#0, projects/atlas.md#0, projects/beacon-lab.md#0, projects/beacon.md#0, projects/bridge-north.md#0, projects/bridge.md#0.
-
-Source coverage: 100.0% · Time: 7.80 s · Evidence: Expected sources found · 2 model calls, 2 graph queries.
-
-### Q10 · global — Melyik beszállító mely projekteken dolgozik? Különítsd el az üzemeltetési és a hardveres feladatokat is!
-
-Expected answer:
-
-> NovaCloud: Atlas API gateway hosting; SafeDesk: Atlas és Beacon Lab riasztásfigyelés; GreenWire: Beacon és Bridge North hálózati eszközök és karbantartás; ClearID Kft.: Bridge személyazonosság-ellenőrzés; DataLoom: Atlas Archive archívumtárolás; ClearID Audit Kft.: Bridge North terminál-hozzáférési audit.
-
-Relevant sources: vendors/novacloud.md, vendors/safedesk.md, vendors/greenwire.md, vendors/clearid.md, vendors/dataloom.md, vendors/clearid-audit.md.
-
-**Vector Standard**
-
-> A rendelkezésre álló források nem neveznek meg beszállítókat, és nem kapcsolják a beszállítókat konkrét projektekhez. A projektfelsorolás csak az érintett területeket sorolja fel: támogatási jegykezelés, munkavállalói beléptetés, irodai hálózat, iratmigráció, raktári betanítás és pénzügyi hálózati tesztkörnyezet. [Source: company.md#0]
->
-> Ezért a beszállítók projektjeit, illetve az üzemeltetési és hardveres feladatok közötti különbséget a források alapján nem lehet megállapítani.
-
-Retrieved sources: people/roles.md#3, people/roles.md#4, people/roles.md#0, company.md#0.
-
-Source coverage: 0.0% · Time: 2.79 s · Evidence: Some expected sources missing · 1 model calls, 1 vector searches.
-
-Note: Some expected source documents were not retrieved.
-
-**Vector Multi-step**
-
-> Nincs elegendő információ a korpuszban.
-
-Retrieved sources: people/roles.md#3, vendors/greenwire.md#0, projects/beacon.md#0, projects/atlas-archive.md#0, company.md#0, people/roles.md#0.
-
-Source coverage: 16.7% · Time: 6.59 s · Evidence: Intermediate evidence unverified · 4 model calls, 2 vector searches.
-
-Note: A search step returned no evidence or its extracted answer could not be verified after one retry.
-
-**Graph RAG**
-
-> | Beszállító | Projekt(ek) és feladat |
-> |---|---|
-> | **ClearID Audit Kft.** | **Project Bridge North** — terminál-hozzáférések auditja; ez felülvizsgálati feladat, nem hardverszállítás. [Source: vendors/clearid-audit.md#0] |
-> | **ClearID Kft.** | **Project Bridge** — személyazonosság- és dokumentum-ellenőrzés API-n keresztül; nem hardveres feladat. [Source: vendors/clearid.md#0] |
-> | **DataLoom Zrt.** | **Project Atlas Archive** — kezelt archívumtárolás; a szolgáltatás dokumentumok megőrzését és felügyelt visszaállítását is támogatja. [Source: vendors/dataloom.md#0] |
-> | **GreenWire Zrt.** | **Project Beacon** és **Project Bridge North** — hálózati kapcsolók és eszközkarbantartás, tehát hardveres feladatok. [Source: vendors/greenwire.md#0] |
-> | **NovaCloud Ltd.** | **Project Atlas** — kezelt API-átjáró hosztolása, tanúsítvány-karbantartással; üzemeltetési feladat. [Source: vendors/novacloud.md#0] |
-> | **SafeDesk Kft.** | **Project Atlas** és **Project Beacon Lab** — riasztásfigyelés; üzemeltetési feladat. [Source: vendors/safedesk.md#0] |
->
-> A GreenWire feladatait sorolom a hardveres kategóriába; a többi felsorolt szolgáltatás nem hardverszállítás, hanem audit, ellenőrzés, tárolás, hosztolás vagy monitorozás.
-
-Retrieved sources: vendors/clearid-audit.md#0, vendors/clearid.md#0, vendors/dataloom.md#0, vendors/greenwire.md#0, vendors/novacloud.md#0, vendors/safedesk.md#0.
-
-Source coverage: 100.0% · Time: 7.13 s · Evidence: Expected sources found · 2 model calls, 2 graph queries.
-
-### Q11 · global — Milyen okok álltak a 2026 augusztusa és októbere közötti lezárt incidensek mögött?
-
-Expected answer:
-
-> Beacon: hibás switch firmware; Atlas: hibás gateway routing; Bridge North: betelt helyi nyomtatási kvóta; Bridge: személyazonosság-ellenőrzési időtúllépések; Beacon Lab: megmaradt duplikált riasztási feliratkozás; Atlas Archive: hibás dátumformátum a batch manifestben.
-
-Relevant sources: incidents/beacon.md, incidents/atlas.md, incidents/bridge-north.md, incidents/bridge.md, incidents/beacon-lab.md, incidents/atlas-archive.md.
-
-**Vector Standard**
-
-> A lezárt incidensek okai:
->
-> - **2026. augusztus – Project Beacon:** a csere hálózati kapcsoló hibás firmware-e okozta az időszakos hálózati megszakadásokat. [Source: incidents/beacon.md#0]
-> - **2026. szeptember – Project Atlas:** a telepítés során bevezetett hibás átjáró-útválasztási szabály okozta az API-kiesést. [Source: incidents/atlas.md#0]
-> - **2026. október – Project Bridge:** a külső személyazonosság-ellenőrző szolgáltatás ismétlődő időtúllépései okozták a bevezetési késéseket. [Source: incidents/bridge.md#0]
-> - **2026. október – Project Atlas Archive:** a csomagjegyzék dátumformátuma nem volt kompatibilis az értelmezővel, ezért a dokumentumcsomagot elutasították. [Source: incidents/atlas-archive.md#0]
-
-Retrieved sources: incidents/atlas-archive.md#0, incidents/beacon.md#0, incidents/atlas.md#0, incidents/bridge.md#0.
-
-Source coverage: 66.7% · Time: 3.14 s · Evidence: Some expected sources missing · 1 model calls, 1 vector searches.
-
-Note: Some expected source documents were not retrieved.
-
-**Vector Multi-step**
-
-> Nincs elegendő információ a korpuszban.
-
-Retrieved sources: incidents/bridge.md#0, incidents/beacon.md#0, incidents/atlas-archive.md#0, emails/invoice-allocation.md#3.
-
-Source coverage: 50.0% · Time: 4.47 s · Evidence: Intermediate evidence unverified · 3 model calls, 1 vector searches.
-
-Note: A search step returned no evidence or its extracted answer could not be verified after one retry.
-
-**Graph RAG**
-
-> A 2026 augusztusa és októbere közötti lezárt incidensek okai:
->
-> - **Augusztus 25. – Project Beacon:** hibás firmware egy cserehálózati kapcsolón. [Source: incidents/beacon.md#0]
-> - **Szeptember 18. – Project Atlas:** telepítés közben bevezetett helytelen átjáró-útválasztási szabály. [Source: incidents/atlas.md#0]
-> - **Szeptember 30. – Project Bridge North:** kimerült a helyi nyomtatási sor kvótája. [Source: incidents/bridge-north.md#0]
-> - **Október 9. – Project Bridge:** ismétlődő időtúllépések a külső személyazonosság-ellenőrző szolgáltatásban. [Source: incidents/bridge.md#0]
-> - **Október 16. – Project Beacon Lab:** egy képzés után bekapcsolva maradt egy duplikált riasztási feliratkozás. [Source: incidents/beacon-lab.md#0]
-> - **Október 27. – Project Atlas Archive:** a kötegmanifestummal használt dátumformátum nem volt kompatibilis. [Source: incidents/atlas-archive.md#0]
-
-Retrieved sources: incidents/atlas-archive.md#0, incidents/atlas.md#0, incidents/beacon-lab.md#0, incidents/beacon.md#0, incidents/bridge-north.md#0, incidents/bridge.md#0.
-
-Source coverage: 100.0% · Time: 7.29 s · Evidence: Expected sources found · 2 model calls, 2 graph queries.
-
-### Q12 · global — Milyen rendszeres felülvizsgálati és megőrzési határidőket kell betartani a külsős hozzáféréseknél, a beszállítóknál és a projektiratoknál?
-
-Expected answer:
-
-> Külsős fiók: legfeljebb 30 nap, megújítás 5 nappal lejárat előtt. Beszállítói kockázat: évente; szolgáltatási teljesítmény: negyedévente. Bizalmas projektirat: lezárás után 24 hónap; nyilvános oktatási anyag: visszavonás után 12 hónap.
-
-Relevant sources: policies/access.md, policies/vendors.md, policies/data.md.
-
-**Vector Standard**
-
-> A rendelkezésre álló források nem írják le, milyen rendszeres felülvizsgálati határidők vonatkoznak a külsős hozzáférésekre vagy a beszállítókra, illetve meddig kell megőrizni a hozzájuk kapcsolódó iratokat.
->
-> A projektiratokra a szabályzat szerint a bizalmas fájlokat a projekt lezárásától számított 24 hónapig kell megőrizni. A megőrzési idő kezdetét az esemény tulajdonosának kell rögzítenie; a dokumentum piszkozatának létrehozási dátuma nem indítja el az időszakot. [Source: policies/data.md#0]
-
-Retrieved sources: people/roles.md#0, policies/data.md#0, projects/beacon.md#0, projects/atlas.md#6.
-
-Source coverage: 33.3% · Time: 3.41 s · Evidence: Some expected sources missing · 1 model calls, 1 vector searches.
-
-Note: Some expected source documents were not retrieved.
-
-**Vector Multi-step**
-
-> Nincs elegendő információ a korpuszban.
-
-Retrieved sources: people/roles.md#0, vendors/clearid-audit.md#0, policies/data.md#0, projects/atlas.md#6.
-
-Source coverage: 33.3% · Time: 4.22 s · Evidence: Intermediate evidence unverified · 3 model calls, 1 vector searches.
-
-Note: A search step returned no evidence or its extracted answer could not be verified after one retry.
-
-**Graph RAG**
-
-> - **Külsős hozzáférések:** Az ideiglenes fiók kezdeti érvényessége legfeljebb **30 nap**. A megújítási kérelmet a lejárat előtt **5 nappal** kell benyújtani. [Source: policies/access.md#0]
-> - **Beszállítók:** A beszállítói kockázatot **évente egyszer**, a szolgáltatási teljesítményt **negyedévente** kell felülvizsgálni. [Source: policies/vendors.md#0]
-> - **Projektiratok:** A bizalmas projektfájlokat a projekt lezárásától számítva **24 hónapig** kell megőrizni. A megőrzési idő kezdő eseményét rögzíteni kell; a piszkozat létrehozási dátuma nem indítja el az időtartamot. [Source: policies/data.md#0]
-
-Retrieved sources: policies/access.md#0, policies/data.md#0, policies/vendors.md#0.
-
-Source coverage: 100.0% · Time: 6.47 s · Evidence: Expected sources found · 2 model calls, 2 graph queries.
-
-## Missing evidence
-
-- Q02, Vector Standard: Some expected source documents were not retrieved. Missing: policies/access.md.
-- Q05, Vector Standard: Some expected source documents were not retrieved. Missing: projects/bridge.md.
-- Q02, Vector Multi-step: A search step returned no evidence or its extracted answer could not be verified after one retry.
-- Q06, Vector Multi-step: A search step returned no evidence or its extracted answer could not be verified after one retry.
-- Q04, Graph RAG: The question is outside the reviewed graph operations. Missing: meetings/atlas-operations.md.
-
-Showing 5 examples from 15 evidence gaps; all question-level details appear above.
-
-# Part 3 · Automatic extraction and local search
-
-The results above are the November 18 historical baseline. Part 3 uses the same 34 synthetic documents, 170 chunks, and 12 seed-only questions. The canonical chunks total 11,393 text tokens under the `o200k_base` tokenizer, with a range of 51–119 and a median of 62. These are chunk text counts. API calls also include prompts and output.
-
-## Extraction quality observations
-
-The shared ten-chunk experiment sample was fixed before the first live extraction. It includes a company overview and planning excerpt, a role list, a project profile, two vendor documents, an incident, a policy, a meeting excerpt, and a training email. The shortest case is the planning excerpt and the longest is the role list.
-
-| Reference | ID | Tokens |
-|---|---|---:|
-| company.md#0 | ecee9242-95fe-5cf3-b330-88c06f0d54a6 | 78 |
-| company.md#4 | 685bce7a-cbc9-5e45-8fdc-e7ac96ddae05 | 51 |
-| people/roles.md#4 | 8ae5b055-28b5-5130-b228-bfc04eddf925 | 119 |
-| projects/atlas-archive.md#0 | a1a83212-8cba-5a78-94a6-89399de23ddb | 75 |
-| vendors/clearid.md#0 | f49ba429-b000-5f15-8a91-79a695200605 | 74 |
-| vendors/clearid-audit.md#2 | 79a93598-7699-5f79-bc80-870a3efeb0d5 | 63 |
-| incidents/atlas.md#0 | 5c938be3-14ab-59fb-b518-d1ed74b52f71 | 72 |
-| policies/data.md#0 | 9a590a5a-70b9-5bdf-9276-b7006e88099f | 60 |
-| meetings/atlas-operations.md#1 | 61be5f01-f4b1-5d5e-ae38-cca60fdcf971 | 57 |
-| emails/finance-training.md#0 | c261218b-32b7-5305-b2bf-4de250f64892 | 107 |
-
-The initial pilot with `gpt-6-luna` accepted 29 entity mentions and rejected all 12 proposed relationships. The source `company.md#0` contains “HelioWorks Kft. has five departments: IT, HR, Procurement, Finance and Operations.” The model emitted `{"kind":"Company-HAS_DEPARTMENT->Department","start":0,"end":1}` for the IT link. The quote supports the fact, but the model copied the prompt's endpoint notation into a field that requires the relationship type `HAS_DEPARTMENT`. The schema-guided output now constrains the type fields to allowed values. The pilot used 4,606 input tokens, 3,317 output tokens, and 39.04 cumulative seconds in ten calls.
-
-The planning excerpt `company.md#4` is naturally sparse for this schema because it discusses tentative staffing and equipment proposals without named actors or approved links. `meetings/atlas-operations.md#1` describes concrete test and audit steps. The schema has no type for a test request or acceptance checkpoint, so a zero-triplet result can be expected even when the prose contains useful operational information.
-
-## Automatic extraction results
-
-`gpt-6-luna` completed all 170 chunks on the revised schema. There were no malformed structured responses, invalid types, or retries. String properties and endpoint pairs were checked after parsing. Two of 38 proposed triplets failed the exact quotation check. The completed graph retains 36 triplets with literal quotes and source references. The source audit below evaluates semantic support separately. The 170 model responses used 92,143 input and 33,661 output tokens and took 472.43 cumulative API seconds. The estimated uncached model cost is $0.02604.
-
-| Accepted per chunk | Min | Median | Max | Corpus total |
+| Fixed ten-chunk pilot | Accepted entities / links | Rejected records | Input / output tokens | Cumulative API seconds |
 |---|---:|---:|---:|---:|
-| Distinct typed entity names | 0 | 0 | 12 | 154 |
-| Distinct directed triplets | 0 | 0 | 5 | 36 |
-| Distinct relationship types | 0 | 0 | 2 | — |
-| Entity names per 1,000 text tokens | 0 | 0 | 153.85 | 13.52 per 1,000 |
-| Triplets per 1,000 text tokens | 0 | 0 | 64.10 | 3.16 per 1,000 |
+| Luna, schema | 29 / 12 | 0 | 5,506 / 3,248 | 40.11 |
+| Luna, free | 120 / 80 | 3 | 3,956 / 15,211 | 100.37 |
+| Luna, one additional gleaning pass | 3 / 0 | 0 | 7,577 / 2,557 | 37.95 |
+| GPT-4.1 mini, schema | 34 / 14 | 9 | 5,526 / 2,272 | 48.66 |
 
-- Entity frequency per chunk before graph-wide resolution — 75 Department, 30 Project, 25 Person, 10 Incident, 6 Policy, 6 Vendor, 2 Company.
-- Relation frequency per chunk — 12 WORKS_IN, 6 LEADS, 6 SUPPLIES, 5 HAS_DEPARTMENT, 3 AFFECTS, 3 APPROVES, 1 OWNS_CONTRACT.
-- Entity count histogram — 99 chunks had zero, 23 had one, 30 had two, 10 had three, six had four, one had five, and one had twelve.
-- Triplet count histogram — 141 chunks had zero, 25 had one, three had two, and one had five. The densest chunk was `company.md#0` with 5 triplets per 78 tokens. `vendors/novacloud.md#0` followed with 2 per 72, and `people/roles.md#2` had 1 per 56. The roles excerpt establishes the named employee and department in a single sentence.
+The first unconstrained-label pilot rejected all 12 proposed links when the model put full endpoint notation in the type field. The revised guided schema constrained that field. In the fixed sample, manual source review found 11 supported and one weaker header inference for Luna, versus ten supported, one weaker and three unsupported for mini. Free extraction added genuine out-of-schema details but produced 59 inconsistent raw relationship type spellings. Gleaning added descriptions of known identities without recovering another directed fact.
 
-The first rejected relationship in `vendors/greenwire.md#0` (`8cc53d18-2345-52b8-aaee-df8b583d59eb`) was `GreenWire Zrt. → SUPPLIES → Project Bridge North` with proposed quote “GreenWire Zrt. supplies network switches and equipment maintenance for Project Bridge North”. The original reads “GreenWire Zrt. supplies network switches and equipment maintenance for Project Beacon and Project Bridge North.” The model shortened a coordinated statement into a string absent from the chunk. `vendors/safedesk.md#0` (`049e1552-8a0d-5ada-91ac-bf7a192acbc0`) lost the Beacon Lab link for the same reason. An exact quote protects provenance and can still reject a true relationship if the model paraphrases.
+## Communities, routing and Global controls
 
-`incidents/atlas-archive.md#0` extracted the October manifest rejection and Project Atlas Archive as isolated records in that chunk, despite the heading and sentence “On 2026-10-27, Project Atlas Archive rejected a pilot document batch.” The relationship is expressible as AFFECTS and was missing. `vendors/clearid-audit.md#2` returned no entities even though “Operations confirms the completion date and keeps the original exception reference.” Operations is expressible as a standalone Department, while the confirmation itself falls outside the relationship schema. These source checks distinguish weak coverage, literal quote rejection and legitimate schema sparsity.
+**Graph and reports.** The original 60 entities and 31 business links formed 30 components, including 29 singletons. Each distinct directed business edge contributed unit weight to its undirected endpoint pair. At seed 42, resolution 1 and size threshold 8, Leiden produced 34 roots and three children. The 8-member Operations community joined two projects through Operations, Miklós Fekete, Nóra Váradi, Project Bridge North, Project Atlas Archive, ClearID Audit Kft., DataLoom Zrt. and the September print-queue incident. Its seven internal edges supported a cross-project group while preserving distinct project identities.
 
-## Graph deduplication
+Level 0 covered all entities in 34 reports with 52 distinct cited chunks across 32 documents. At level 1, replacing one parent with three children required 36 reports for complete coverage. Building all 37 unique reports took 111.09 s, 37 calls, 13,697 input and 3,209 output tokens, and zero cache hits (estimated $0.00297). All inputs fitted directly into the 2,400-token evidence budget, with a largest of 1,298 tokens. Rollup was exercised with a controlled oversized parent. An unchanged index check took 2.1 s without model generation. A previous attempt stopped on an invalid citation and lacked usage accounting.
 
-| State | Business nodes | Business links | Largest weak component | Isolates | Nodes in exactly one chunk | Entity proof identities | Link proof identities |
+**Auto.** Before routing, Q01 allowed Standard or Local, Q02–Q04 Standard, Q05–Q08 Local and Q09–Q12 Global. The 12 live decisions comprised five Standard, six Local and one Global. Eight met the rubric (66.7%). They used 1,771 input and 144 output tokens at 2.45 s per call on average. Replaying the chosen direct answers gave 7/12 full and 73.6% coverage. A separate end-to-end Auto Q10 stream selected Local and finished in 7.03 s.
+
+| Routing error | Selected | Acceptable | Content of selected answer |
+|---|---|---|---|
+| Q03 | Local | Standard | Correct timeout cause and 18 applicants affected |
+| Q09 | Standard | Global | Incomplete project list and dates |
+| Q10 | Local | Global | Partial supplier mapping |
+| Q12 | Standard | Global | Partial policy coverage |
+
+**Zero-score control.** Q10 had four positive and 30 zero scores. With the same saved Maps and ten source references, including the zeros expanded Reduce from 465 to 736 context tokens and changed model input/output from 637/433 to 908/455. Both answers omitted SafeDesk's Beacon Lab assignment. Only one extra Reduce ran.
+
+### Four optional experiments
+
+**A and D · Leiden sensitivity and Louvain.** Each layout used the same weighted graph, seed and report pipeline. The comparison below evaluates all modularities at resolution 1. “Cut” counts terminal branches carried forward. The 29 isolated roots are additional to the non-isolated root sizes shown.
+
+| Layout | Non-isolated root sizes | Fine cut | Root / fine modularity | New reports / cache hits | New input / output | Detect / reports | Q09–Q12 coverage, root / fine |
+|---|---|---:|---:|---:|---:|---|---|
+| Leiden 1.0, threshold 8 | 5, 6, 6, 6, 8 | 36 | .633195 / .607700 | 37 / 0 | 13,697 / 3,209 | 1.13 ms / 111.09 s | 75.0% / 79.2% |
+| Leiden 1.0, threshold 6 | 5, 6, 6, 6, 8 | 39 | .633195 / .571280 | 6 / 37 | 3,739 / 850 | 0.31 ms / 55.44 s | 75.0% / 66.7% |
+| Leiden 1.5, threshold 8 | 2, 3, 4, 5, 5, 6, 6 | 36 | .620187 / .620187 | 3 / 33 | 2,415 / 524 | 0.27 ms / 27.76 s | 66.7% / same cut |
+| Louvain 1.0 | 5, 6, 6, 6, 8 | 36 | .633195 / .607700 | 0 / 37 | 0 / 0 | 2.04 ms / 0.06 s | 75.0% / unrun |
+
+The resolution-1.5 partition scored .543184 under its own objective. Lowering the threshold from 8 to 6 while using the fine cut raised Q09's project coverage from 1/6 to 2/6, compared with 0/6 at default level 0. It also lost supplier deadlines on Q12. On the four portfolio questions, default coarse, default fine and higher-resolution layouts each achieved one full answer. Threshold 6 fine achieved zero. Louvain reproduced the default memberships and all 37 report inputs, allowing exact Map and Reduce replay.
+
+**B · Index and query costs.** A matched live Q10 stream used the following resources. Database readiness is included in wall time and excluded from retrieval counts. Charges use the recorded Nov 30, 2026 rates of $0.10/$0.50 per million chat input/output tokens and $0.02 per million embedding input tokens. [Chat model](https://developers.openai.com/api/docs/models/gpt-6-luna) · [Embedding model](https://developers.openai.com/api/docs/models/text-embedding-3-small)
+
+| Q10 | Query embedding tokens | Vector searches / Neo4j queries | Context tokens | LLM calls | Chat input / output | Wall time | Full-rate estimate |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Before resolution | 154 | 36 | 6 | 87 | 154 | 154 | 36 |
-| After resolution | 60 | 31 | 31 | 29 | 40 | 154 | 36 |
+| Pure Local | 43 | 7 / 5 | 2,991 | 1 | 3,106 / 360 | 6.67 s | $0.000491 |
+| Global | 0 | 0 / 1 | 454 | 34 Maps + 1 Reduce | 9,253 / 1,429 | 23.88 s | $0.001640 |
 
-Removing 94 repeated mentions and five repeated directed links preserved every distinct proof tuple. The comparison uses the same graph representation with mention IDs before resolution and canonical IDs afterwards. Forty of 60 canonical entities appeared in a single chunk (66.7%), while 29 had degree zero. Finance retained evidence from 19 chunks, HR from 13 and Operations from 12. `Péter Varga → WORKS_IN → Finance` merges the role list and the training email. Twenty canonical entities kept multiple distinct descriptions.
+Local reported 3,103 cached input tokens, lowering its estimate to $0.000212 at the observed discounted rate. **Ten seed-like new documents** at the original 650-character split would yield roughly 50 chunks, 3,374 chunk-embedding tokens, 50 extraction calls and 27,101/9,900 extraction tokens. Depending on reuse, the entity scenarios were 0, approximately 18 (652 tokens), or approximately 45 (744 tokens). Report scenarios ranged from zero unchanged inputs to 37 changed existing reports, or about 48 if the graph grew proportionally. The combined $0.0077–$0.0116 is a projection for those scenarios. Each upload has its own graph scope.
 
-HelioWorks Kft. has the highest business degree, five. Each link records one of the five departments enumerated together in the operating plan. Distinct ClearID and ClearID Audit vendor nodes, all three near-name project pairs, and Nóra Varga and Nóra Váradi remained separate. `ClearID Kft.` represented as Company in the audit vendor document also remained separate from the Vendor record. That is a conservative response to a cross-type mismatch. “Réka” and “Réka Kiss” likewise require evidence beyond name similarity before a merge.
+**C · Static and dynamic selection.** On all 12 questions the dynamic selector chose 24 reports across queries versus 408 for static level 0. Including selector calls, projected logical calls fell from 418 to 46, tokens from 105,494/10,651 to 33,435/3,219 and full-rate cost from $0.01587 to $0.00495. Coverage fell from 69.4% to 66.7% while full answers rose from 3/12 to 5/12. The selector removed distractors on Q01 and Q03 but lost two incident causes on Q11. The actual extra work was 12 selectors and six Reduces with saved Maps. The 5.31 s mean wall time includes replay. The static level-0 run remains the production reference.
 
-## Schema-guided, free, gleaning and model comparison
+## Reproduction and limits
 
-Each condition used the fixed ten-chunk sample above. Counts are unique accepted typed mentions and directed assertions within each chunk, summed across the sample. The gleaning pass also received the initial structured records. Cumulative latency sums individual observed API durations. The sample schema calls were reused from the corpus run.
+From the repository root, activate the project virtual environment. For model calls, configure the provider, populated seed indexes and existing `EXTRACTION_CACHE_DIR`. The statistics command reads the extraction archive for the configured graph profile. The chunk replay uses saved replies. Local score measurements and a new Part 4 comparison can make paid calls.
 
-| Condition | Model | Entities | Triplets | Rejected records | Input tokens | Output tokens | API seconds | Est. USD |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| Schema-guided | gpt-6-luna | 29 | 12 | 0 | 5,506 | 3,248 | 40.11 | 0.00217 |
-| Free | gpt-6-luna | 120 | 80 | 3 | 3,956 | 15,211 | 100.37 | 0.00800 |
-| One gleaning pass | gpt-6-luna | 3 | 0 | 0 | 7,577 | 2,557 | 37.95 | 0.00204 |
-| Schema-guided | gpt-4.1-mini | 34 | 14 | 9 | 5,526 | 2,272 | 48.66 | 0.00585 |
+```powershell
+$env:PYTHONPATH = 'backend'
+python -m app.benchmark part4-stats --seed-dir data/seed --archive evaluation/results/feedback3-chunks-1300.json
+python -m app.benchmark chunk-sizes --seed-dir data/seed --output evaluation/results --replay-only
+python -m app.benchmark local-evidence --seed-dir data/seed --questions evaluation/questions.json --output evaluation/results
+python -m app.benchmark static-global --seed-dir data/seed --questions evaluation/questions.json --output evaluation/results
+```
 
-Estimates use published standard input and output token rates as checked November 28, 2026. They exclude cache discounts and embedding usage. [Luna pricing](https://developers.openai.com/api/docs/models/gpt-6-luna) · [GPT-4.1 mini pricing](https://developers.openai.com/api/docs/models/gpt-4.1-mini)
+To repeat the historical Global controls on the 2,600-profile graph, run `python -m app.benchmark part4 --seed-dir data/seed --questions evaluation/questions.json --output evaluation/results/feedback3-part4 --archive evaluation/results/feedback3-chunks-2600.json` against its matching reports. The archived 650-profile measurements belong to a different snapshot. Use a matching isolated 650-profile graph and `extraction.json` to repeat that experiment.
 
-- **Schema vs free.** Guided extraction used seven entity and six relation types on the sample. Free extraction used 71 and 59 raw distinct type spellings across accepted records, including inconsistent choices such as `covers` and `COVERS`. It captured real information outside the graph's vocabulary, including Programme Code OP-36, the target date for Atlas Archive and document-retention periods. That information can sometimes be carried in a guided entity description or supporting chunk. The free run also produced a missing endpoint at `vendors/clearid.md#0` and put a literal ellipsis into a quote at `emails/finance-training.md#0`. The 80 free triplets cannot be interpreted as 80 newly discovered correct business relations.
-- **Gleaning.** One pass yielded zero new directed facts and three records with entity identities already present on `people/roles.md#4`. New descriptions repeat supported details such as the F-27 cost centre and terminal training. The marginal accepted triplet gain was zero for 10,134 additional model tokens, so the experiment stopped at one pass.
-- **Models.** In a source review of all 26 accepted schema-guided triplets on the sample, Luna yielded 11 directly supported links and one plausible but weaker job-affiliation header. GPT-4.1 mini yielded ten directly supported, one weaker header and three unsupported links. The latter assigned an acceptance reviewer and a coordinator to Support from separate sentences and read “Operations confirms the completion date” as approval of an account closure policy. It also extracted the confirmed programme identifier OP-36 as a separate Project and confused ClearID's type with Company, losing the supplier link through endpoint validation. Luna's Atlas Archive project description preserved the actual date and code within the named project, which is more useful as a search description in this example. Structural validation accepted the unsupported links with exact text. The comparison is a ten-chunk audit, with no extrapolation to corpus-wide semantic precision.
+The 1300-profile checkpoints are `production-1300-index.json`, `local-evidence-64e1993a8844.json` and `static-global-64e1993a8844.json`. Local evidence trials preserve answer hashes and the per-question content review. Static Global retains each structured Map reply, the report identity, selection and Reduce cost. The alternative prompt and trial are recorded under `1300-map-matching-pilot.json` and `matching-control-1300/`. For the historical `feedback3-local` scoring replay, point the backend at the matching graph snapshot and chunk profile. On resume, the Local benchmark reruns retrieval for each score using the saved query vectors. It checks the context, sources, subgraph, retrieval diagnostics and search counts against the checkpoint before reusing an answer. Changed inputs or retrieval require a separate output directory. `feedback3-chunks-*.json` contains the separate extraction checkpoints. `feedback3-local-baseline.json` preserves the old and new graph contexts for the same query vectors. `feedback3-answers-*.json` stores per-snapshot contexts, answers and costs. `feedback3-content-review.json` records per-question grades and exact answer hashes. `feedback3-global-2600.json`, `feedback3-routing.json`, `feedback3-multistep.json` and `feedback3-index-2600.json` preserve the final measured runs.
 
-## Fresh four-mode evaluation
+Local run artifacts under `evaluation/results/` retain raw evidence separately from this report. `extraction.json` contains the validated occurrences, `context-controlled.json` the fixed-vector comparisons and `final-evaluation/evaluation.json` the Nov 28 Compose answers. `part4.json` holds the 36 direct answers, 12 routes, 456 distinct Map results and controlled experiments. `part4-index.json` and `part4-live-smoke.json` record the original report build and matched API costs. [Benchmark implementation](../backend/app/benchmark.py) · [Evaluation implementation](../backend/app/evaluation.py)
 
-The four seed-only runs completed November 27, 2026 UTC on the same corpus fingerprint. Coverage is the mean fraction of required source documents retrieved on completed questions. Mean latency uses the same completed runs. The chat-model token totals include planning and verification where those calls exposed usage. The Local Graph RAG vector-search count is the sum of its seven per-label Neo4j index searches for each query. Neo4j query counts include the batched index query and each evidence or expansion query. They exclude readiness checks. Local search executes two readiness reads per question.
-
-| Mode | Finished | Coverage | Local | Multi-hop | Global | Avg. time | Model calls | Vector searches | Neo4j queries | Model input / output tokens |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Vector Standard | 12/12 | 62.5% | 75.0% | 75.0% | 37.5% | 3.12 s | 12 | 12 | 0 | 5,671 / 1,145 |
-| Vector Multi-step | 11/12 | 74.2% | 100.0% (3/4) | 91.7% | 37.5% | 6.37 s | 41 | 18 | 0 | 20,540 / 1,990 |
-| Reviewed Graph RAG | 12/12 | 91.7% | 75.0% | 100.0% | 100.0% | 4.64 s | 23 | 0 | 22 | 16,290 / 1,930 |
-| Local Graph RAG | 12/12 | 66.7% | 50.0% | 87.5% | 62.5% | 2.75 s | 12 | 84 | 60 | 30,218 / 1,655 |
-
-Estimated standard model charges for the recorded usage were $0.00114 for Vector Standard, $0.00305 for the completed Multi-step questions, and $0.00385 for Local Graph RAG. Cache discounts and embeddings are excluded. This Reviewed Graph RAG run recorded combined usage across two differently priced models, so it has no reliable per-model cost estimate. Multi-step Q02 encountered a structured-response validation error in the model client. The failed question has no recorded usage or source coverage. The final local run used the prompt that supplies retrieved excerpts and graph facts as source data separate from system instructions.
-
-### Answer completeness and source support
-
-The review compared all 48 Hungarian answers with expected facts and the retrieved excerpts. **Full** means all expected substantive facts were present and supported in the retrieved material. **Partial** means a relevant, supported answer omitted one or more expected details. A short answer can be correct for the direct question and still be partial against the expanded reference answer. **Incorrect** means a material claim contradicts the expected facts or the source. **Abstained** means no substantive answer to the question, including the unsupported Reviewed Graph RAG case. **Error** means no answer due to execution failure. The review found zero materially incorrect answers. Source support is assessed against the complete retrieved context as well as the answer's citations.
-
-| Question | Vector Standard | Vector Multi-step | Reviewed Graph RAG | Local Graph RAG |
-|---|---|---|---|---|
-| Q01 · Project lead and start | Full | Full | Full | Full |
-| Q02 · Temporary access | Abstained | Error | Full | Abstained |
-| Q03 · Onboarding incident | Full | Full | Full | Full |
-| Q04 · Rollback allowance | Partial | Full | Abstained | Abstained |
-| Q05 · Supplier → leader department | Abstained | Full | Partial | Full |
-| Q06 · Storage supplier → leader | Full | Abstained | Full | Full |
-| Q07 · Incident → project suppliers | Abstained | Abstained | Full | Full |
-| Q08 · Archive programme leader → department | Full | Full | Full | Full |
-| Q09 · Projects, leads and dates | Partial | Abstained | Full | Partial |
-| Q10 · Supplier assignments | Abstained | Abstained | Full | Partial |
-| Q11 · Closed incident causes | Partial | Abstained | Full | Partial |
-| Q12 · Review and retention terms | Partial | Abstained | Partial | Partial |
-| **Full / Partial / Abstained / Error** | **4 / 4 / 4 / 0** | **5 / 0 / 6 / 1** | **9 / 2 / 1 / 0** | **6 / 4 / 2 / 0** |
-
-| Full answers per category | Vector Standard | Vector Multi-step | Reviewed Graph RAG | Local Graph RAG |
-|---|---:|---:|---:|---:|
-| Local | 2/4 | 3/4 | 3/4 | 2/4 |
-| Multi-hop | 2/4 | 2/4 | 3/4 | 4/4 |
-| Global | 0/4 | 0/4 | 3/4 | 0/4 |
-
-Q04's standard answer gave the correct 35 minutes but skipped the timing boundaries. The Multi-step answer included those details. The local answer appropriately withheld the duration, although its citation points to an unrelated September incident. Q09 was assessed on the expected project, lead and date list. The reviewed and local answers both qualified the approval status because the retrieved excerpts did not establish it. On Q12 the reviewed graph retrieved every gold document but omitted the 12-month training material rule. The local mode covered that rule but omitted the temporary access terms. These cases separate answer content, support and source coverage.
-
-### Multi-hop findings
-
-- **Q05.** Local Graph RAG included `ClearID Kft. → SUPPLIES → Project Bridge ← LEADS ← Tamás Fekete → WORKS_IN → HR` and named all four with three citations. Multi-step returned the same full chain. The reviewed answer gave the correct person and department and left the project name implicit. The local graph kept ClearID Audit and Bridge North distinct despite retrieving both as nearby candidates.
-- **Q06.** The path `DataLoom Zrt. → SUPPLIES → Project Atlas Archive ← LEADS ← Nóra Váradi` gave the local answer with both sources. Vector Standard also answered correctly. Multi-step retrieved both expected sources and then abstained when intermediate evidence verification failed.
-- **Q07.** The incident's `AFFECTS` link to Project Atlas and two incoming `SUPPLIES` links supplied the two requested vendors and their services to both graph modes. Both vector runs abstained. The local context included the independently quoted incident and both vendor sources.
-- **Q08.** Local search gave the same correct leader and department through `LEADS` and `WORKS_IN`. It used the Operations signature in `emails/archive-capacity.md#0` and the project profile, yielding 50% gold source coverage because the gold list expects `people/roles.md`. Both vector modes also answered correctly. This is a correct alternate-source answer, rather than a failure to connect the two facts.
-
-Local Graph RAG outperformed Vector Standard on multi-hop coverage (87.5% versus 75.0%) and global coverage (62.5% versus 37.5%). It retrieved fewer expected local documents (50.0% versus 75.0%). The reviewed graph still covered all global gold sources. Local Q02 and Q04 had unused context space and no required excerpt in the final context. Q09–Q10 reached the token budget. Some broader omissions also reflect missing links, including the two rejected supplier quotes.
-
-## Context budget experiments
-
-All 12 questions were repeated using the same batched question embeddings across the local control and two variants. One setting changed per variant. Graph hops stayed at three and all runs used the same corpus and model settings. Each condition finished 12/12 questions. Candidate and validated-ranked counts were equal in these runs. The controlled run uses a separate batch of embeddings from the four-mode comparison above.
-
-| top_k / context cap | Anchors | Candidate / ranked nodes | Candidate / ranked edges | Context nodes | Context edges | Context tokens | top_k capped | Token-capped | Coverage | Model input / output tokens |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 4 / 3,000 | 4 | 19.33 | 18.42 | 18.83 | 17.83 | 2,446 | 12/12 | 2/12 | 75.0% | 30,683 / 1,529 |
-| 8 / 3,000 | 8 | 27.00 | 26.17 | 22.75 | 20.58 | 2,967 | 12/12 | 11/12 | 79.2% | 36,941 / 1,691 |
-| 4 / 6,000 | 4 | 19.33 | 18.42 | 19.33 | 18.42 | 2,545 | 12/12 | 0/12 | 77.8% | 31,877 / 1,694 |
-
-Graph sizes and context tokens are means. The top_k flag indicates an additional candidate beyond the selected anchors. The token flag indicates at least one ranked item excluded for size. Mean latencies were 1.72 s, 1.74 s and 1.82 s respectively, excluding the reused query embedding batch. Estimated model costs were $0.00383, $0.00454 and $0.00403 across the 12 answers.
-
-- **Only top_k increased.** Q08 added `people/roles.md#1` and reached full document coverage, while the answer still used the email as its employment source. Q11 gained `incidents/beacon-lab.md#0` and `incidents/bridge-north.md#0`, answering five causes. Ranking competition displaced two desired project sources in Q09 and `vendors/dataloom.md#0` in Q10. More anchors can consume the same token budget earlier.
-- **Only the token cap increased.** Q10 retained the same 28 candidate nodes and 28 candidate edges. The context grew from 2,991 to 3,868 tokens, adding `vendors/greenwire.md#0` and `vendors/safedesk.md#0`. The answer gained the GreenWire hardware assignments and SafeDesk monitoring, even though one link for each supplier had been rejected during extraction. Their accepted evidence chunks contain both supported projects. Q09 took 317 more context tokens without recovering the absent Project Atlas source.
-- **Limits of attribution.** An initial sensitivity run that repeatedly requested question embeddings returned different upstream candidates for Q02 and Q11 even in its budget-only comparison. The controlled run reused fixed vectors and produced identical upstream counts in its two budget conditions. Q04 still did not retrieve the rehearsal excerpt, even though the extractor accepted Project Atlas in that chunk. The project had other proofs and selecting one supporting chunk per fact can leave the meeting excerpt out.
-
-The benchmark CLI writes the complete fresh answer texts, source references, model usage, timing and used subgraphs to a separate export.
-
-## Final Docker Compose evaluation
-
-On November 28, 2026 UTC the four modes ran sequentially through the Next.js proxy and FastAPI against the Compose databases. Each run used the same 12 questions and seed fingerprint. The reviewed graph and the 60-entity, 31-link automatic graph were ready. The automatic graph reused the validated extraction results for all 170 chunks. The fresh run leaves both historical comparisons and the separate context experiments above intact.
-
-| Mode | Finished | Source coverage | Local | Multi-hop | Global | Mean time | Model calls | Vector searches | Neo4j queries | Model input / output tokens |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Vector Standard | 12/12 | 62.5% | 75.0% | 75.0% | 37.5% | 2.37 s | 12 | 12 | 0 | 5,671 / 1,232 |
-| Vector Multi-step | 12/12 | 70.8% | 100.0% | 66.7% | 45.8% | 5.18 s | 46 | 20 | 0 | 22,684 / 2,433 |
-| Reviewed Graph RAG | 12/12 | 91.7% | 75.0% | 100.0% | 100.0% | 4.12 s | 23 | 0 | 22 | 16,290 / 2,009 |
-| Local Graph RAG | 12/12 | 66.7% | 50.0% | 87.5% | 62.5% | 2.28 s | 12 | 84 | 60 | 30,218 / 1,603 |
-
-The 84 Local Graph RAG searches count seven Neo4j label-index searches per question. The 60 Neo4j queries count the batched retrieval and its expansion and evidence reads, excluding readiness reads. The estimated uncached chat-model charges are $0.00118 for Standard, $0.00348 for Multi-step and $0.00382 for Local Graph RAG. Reviewed Graph RAG uses two differently priced models and this artifact records aggregate usage without the split. These estimates exclude embeddings and discounts. [GPT-6 Luna Standard pricing](https://developers.openai.com/api/docs/models/gpt-6-luna)
-
-The answer audit uses the same expanded reference facts and source-support checks as the earlier comparison. **Partial** includes a correct but implicit or omitted link in a multi-hop answer. Every returned reference and snippet matched its seed chunk, and every cited reference was returned for the corresponding answer. Correctly attached citations can still accompany an incomplete answer.
-
-| Question | Standard | Multi-step | Reviewed Graph | Local Graph |
-|---|---|---|---|---|
-| Q01 · Project lead and date | Full | Full | Full | Full |
-| Q02 · Temporary access | Abstained | Abstained | Full | Abstained |
-| Q03 · Onboarding incident | Full | Full | Full | Full |
-| Q04 · Rollback allowance | Full | Full | Abstained | Abstained |
-| Q05 · Supplier, project and department | Abstained | Abstained | Partial | Partial |
-| Q06 · Storage supplier and project lead | Full | Full | Partial | Full |
-| Q07 · API incident and suppliers | Abstained | Abstained | Full | Full |
-| Q08 · Archive lead and department | Full | Full | Full | Full |
-| Q09 · Project list and leads | Partial | Partial | Full | Partial |
-| Q10 · Suppliers and project assignments | Abstained | Abstained | Full | Partial |
-| Q11 · Incident causes | Partial | Abstained | Full | Partial |
-| Q12 · Review and retention terms | Incorrect | Abstained | Partial | Partial |
-| **Full / Partial / Abstained / Incorrect / Error** | **5 / 2 / 4 / 1 / 0** | **5 / 1 / 6 / 0 / 0** | **8 / 3 / 1 / 0 / 0** | **5 / 5 / 2 / 0 / 0** |
-
-Full answers by category (local / multi-hop / global) were **3 / 2 / 0** for Standard, **3 / 2 / 0** for Multi-step, **3 / 2 / 3** for Reviewed Graph, and **2 / 3 / 0** for Local Graph, out of four questions per category.
-
-- **Q02.** Multi-step returned `insufficient` after four model calls and two vector searches. Its context included `policies/access.md#0`, so full source coverage did not produce a verified intermediate answer. The earlier structured-response error did not recur. Reviewed Graph delivered both access deadlines.
-- **Q04.** Both vector modes explained the 35-minute allowance and its start and end conditions. The reviewed template could not answer and the local context did not contain the rehearsal excerpt.
-- **Q05–Q08.** Local search returned the correct direct answer on all four multi-hop questions. Q05 gave Project Bridge, Tamás Fekete and HR, leaving the ClearID assignment implicit despite retrieving all three links. In Q06 it used the DataLoom supply and Nóra Váradi lead links explicitly. Q07 connected the API incident to Project Atlas and both supplier roles. Q08's correct Operations answer used the alternate source `emails/archive-capacity.md#0`, again yielding 50% reference-document coverage.
-- **Q09–Q12.** Local Q09 and Q10 reached the context cap at 2,992 and 2,991 tokens. Local Q11 covered three of six incidents with token headroom. Reviewed Graph gave the complete project, supplier and incident lists. For Q12 the reviewed answer omitted the 12-month training-material rule despite full source coverage, while the local answer included it but missed the temporary-access terms. Standard incorrectly described the 24-month rule as the only retention period in its retrieved excerpt.
-
-<details>
-<summary>Final answers and retrieved sources</summary>
-
-### Q01 — Ki vezeti a Project Atlas Archive programot, és melyik napra tervezik az indulását?
-
-**Vector Standard**
-
-> A Project Atlas Archive programot Nóra Váradi vezeti, és az indulását 2027. február 12-re tervezik. [Source: projects/atlas-archive.md#0]
-
-Retrieved sources — projects/atlas-archive.md#0, projects/atlas.md#0, vendors/dataloom.md#0, meetings/atlas-operations.md#0.
-
-**Vector Multi-step**
-
-> A Project Atlas Archive programot Nóra Váradi vezeti, tervezett indulása 2027. február 12. [Source: projects/atlas-archive.md#0]
-
-Retrieved sources — projects/atlas-archive.md#0, projects/atlas.md#0, vendors/dataloom.md#0, vendors/safedesk.md#0, people/roles.md#3, people/roles.md#0.
-
-**Reviewed Graph RAG**
-
-> A Project Atlas Archive programot Nóra Váradi vezeti, a tervezett indulás dátuma 2027. február 12. [Source: projects/atlas-archive.md#0]
-
-Retrieved sources — projects/atlas-archive.md#0.
-
-**Local Graph RAG**
-
-> A Project Atlas Archive programot Nóra Váradi vezeti; a tervezett indulás dátuma 2027. február 12. [Source: projects/atlas-archive.md#0]
-
-Retrieved sources — incidents/atlas.md#0, incidents/atlas-archive.md#0, projects/atlas-archive.md#0, vendors/dataloom.md#0, vendors/safedesk.md#0, vendors/novacloud.md#0, projects/atlas.md#0, emails/archive-capacity.md#0, emails/atlas-window.md#0, emails/north-rota.md#0, company.md#0, policies/access.md#0, policies/vendors.md#0, people/roles.md#2, projects/bridge-north.md#0.
-
-### Q02 — Hány napra engedélyezhető először egy ideiglenes külsős fiók, és mennyivel a lejárat előtt kell kérni a megújítását?
-
-**Vector Standard**
-
-> A megadott források nem tartalmaznak információt arról, hogy hány napra engedélyezhető először egy ideiglenes külsős fiók, vagy mennyivel a lejárat előtt kell kérni a megújítását.
-
-Retrieved sources — vendors/novacloud.md#2, projects/beacon.md#0, projects/atlas.md#3, projects/atlas.md#4.
-
-**Vector Multi-step**
-
-> Nincs elegendő információ a korpuszban.
-
-Retrieved sources — vendors/clearid.md#0, policies/access.md#0, projects/beacon-lab.md#0, projects/bridge.md#0, projects/beacon.md#0, vendors/greenwire.md#3, projects/beacon.md#5, vendors/novacloud.md#2.
-
-**Reviewed Graph RAG**
-
-> Az ideiglenes külsős fiók kezdetben legfeljebb 30 napra engedélyezhető. A megújítást a lejárat előtt 5 nappal kell kérni. [Source: policies/access.md#0]
-
-Retrieved sources — policies/access.md#0.
-
-**Local Graph RAG**
-
-> A rendelkezésre álló források nem tartalmaznak információt arról, hogy először hány napra engedélyezhető ideiglenes külsős fiók, vagy mennyivel a lejárat előtt kell kérni a megújítását.
-
-Retrieved sources — vendors/clearid-audit.md#0, incidents/beacon.md#0, incidents/bridge.md#0, meetings/beacon-acceptance.md#3, vendors/greenwire.md#0, projects/beacon.md#0, projects/bridge.md#0, vendors/clearid.md#0, projects/bridge-north.md#0, incidents/bridge-north.md#0, people/roles.md#2, people/roles.md#1, emails/north-rota.md#0, company.md#0, policies/vendors.md#0, vendors/novacloud.md#0.
-
-### Q03 — Mi okozta a Project Bridge 2026. október 9-i onboarding elakadását, és hány jelentkezést érintett?
-
-**Vector Standard**
-
-> Az elakadást a külső személyazonosság-ellenőrző szolgáltatás ismétlődő időtúllépései okozták, és 18 jelentkezést érintett. [Source: incidents/bridge.md#0]
-
-Retrieved sources — incidents/bridge.md#0, projects/bridge.md#0, projects/bridge-north.md#0, vendors/clearid.md#0.
-
-**Vector Multi-step**
-
-> Az elakadást a külső személyazonosság-ellenőrző szolgáltatás ismétlődő időtúllépései okozták, és 18 jelentkezést érintett. [Source: incidents/bridge.md#0]
-
-Retrieved sources — incidents/bridge.md#0, projects/bridge.md#0, projects/bridge-north.md#0, incidents/bridge-north.md#0, projects/bridge.md#6, vendors/clearid.md#1, incidents/bridge.md#2.
-
-**Reviewed Graph RAG**
-
-> Az elakadást a külső személyazonosság-ellenőrző szolgáltatás ismétlődő időtúllépései okozták, és 18 jelentkezést érintett. [Source: incidents/bridge.md#0]
-
-Retrieved sources — incidents/bridge.md#0.
-
-**Local Graph RAG**
-
-> A Project Bridge onboarding elakadását a külső személyazonosság-ellenőrző szolgáltatás ismétlődő időtúllépései okozták. Az incidens 18 jelentkezést érintett. [Source: incidents/bridge.md#0]
-
-Retrieved sources — incidents/bridge.md#0, projects/bridge.md#0, incidents/bridge-north.md#0, vendors/clearid-audit.md#0, vendors/clearid.md#0, projects/bridge-north.md#0, people/roles.md#1, emails/north-rota.md#0, company.md#0, emails/archive-capacity.md#0.
-
-### Q04 — Mennyi időt engedélyeztek a Project Atlas visszaállítására a 2026. október 22-i üzemeltetési próbán?
-
-**Vector Standard**
-
-> A 2026. október 22-i üzemeltetési próbán 35 percet engedélyeztek a visszaállításra. Az idő a visszaállítás elrendelésétől addig tart, amíg a régi belépési pont új kérést nem fogad; az auditvárólista egyeztetése külön időként szerepel. [Source: meetings/atlas-operations.md#0]
-
-Retrieved sources — projects/atlas-archive.md#0, projects/atlas.md#0, meetings/atlas-operations.md#0, vendors/dataloom.md#0.
-
-**Vector Multi-step**
-
-> A visszaállításra 35 percet engedélyeztek. Ez az idő attól indul, amikor az ügyeletes mérnök elrendeli a visszaállítást, és addig tart, amíg a régi belépési pont új kérést fogad; az auditvárólista egyeztetése külön időként szerepel. [Source: meetings/atlas-operations.md#0]
-
-Retrieved sources — projects/atlas.md#0, projects/atlas-archive.md#0, meetings/atlas-operations.md#0, vendors/dataloom.md#0.
-
-**Reviewed Graph RAG**
-
-> A gráfos keresés ezt a kérdést még nem támogatja. Projektekre, vezetőikre, részlegekre, beszállítókra, incidensekre és az ideiglenes fiókokra lehet rákérdezni.
-
-Retrieved sources — none.
-
-**Local Graph RAG**
-
-> A források nem tartalmaznak információt a Project Atlas 2026. október 22-i üzemeltetési próbájáról vagy a visszaállításra engedélyezett időről. Nem állapítható meg, mennyi időt engedélyeztek.
-
-Retrieved sources — incidents/atlas.md#0, incidents/atlas-archive.md#0, vendors/dataloom.md#0, incidents/beacon.md#0, vendors/safedesk.md#0, vendors/novacloud.md#0, projects/atlas.md#0, projects/atlas-archive.md#0, vendors/greenwire.md#0, projects/beacon.md#0, emails/atlas-window.md#0, emails/archive-capacity.md#0, people/roles.md#2, policies/access.md#0, company.md#0, policies/vendors.md#0, emails/north-rota.md#0.
-
-### Q05 — Melyik részlegen dolgozik a ClearID Kft. által támogatott projekt vezetője?
-
-**Vector Standard**
-
-> A források nem nevezik meg a Project Bridge vezetőjét, ezért nem állapítható meg, melyik részlegen dolgozik. [Source: vendors/clearid.md#0]
-
-Retrieved sources — vendors/clearid.md#0, vendors/clearid-audit.md#0, people/roles.md#3, people/roles.md#4.
-
-**Vector Multi-step**
-
-> Nincs elegendő információ a korpuszban.
-
-Retrieved sources — vendors/clearid.md#0, vendors/clearid-audit.md#0, vendors/safedesk.md#0, projects/atlas.md#0.
-
-**Reviewed Graph RAG**
-
-> A projekt vezetője, Tamás Fekete, a HR-részlegen dolgozik. [Source: people/roles.md#1]
-
-Retrieved sources — people/roles.md#1, projects/bridge.md#0, vendors/clearid.md#0.
-
-**Local Graph RAG**
-
-> A Project Bridge vezetője Tamás Fekete, aki a HR-en dolgozik. [Source: projects/bridge.md#0; people/roles.md#1]
-
-Retrieved sources — vendors/clearid-audit.md#0, vendors/clearid.md#0, meetings/bridge-launch.md#0, projects/bridge.md#0, people/roles.md#1, incidents/bridge.md#0, projects/bridge-north.md#0, incidents/bridge-north.md#0, company.md#0, emails/north-rota.md#0.
-
-### Q06 — Ki vezeti a DataLoom adattárolási szolgáltatását használó projektet?
-
-**Vector Standard**
-
-> A DataLoom szolgáltatását használó Atlas Archive projektet Nóra Váradi vezeti. [Source: projects/atlas-archive.md#0]
-
-Retrieved sources — vendors/dataloom.md#0, projects/atlas-archive.md#0, projects/atlas.md#0, people/roles.md#3.
-
-**Vector Multi-step**
-
-> A DataLoom szolgáltatását használó Project Atlas Archive-ot Nóra Váradi vezeti. [Source: projects/atlas-archive.md#0]
-
-Retrieved sources — vendors/dataloom.md#0, projects/atlas-archive.md#0, projects/atlas.md#0, people/roles.md#3, vendors/novacloud.md#0.
-
-**Reviewed Graph RAG**
-
-> A DataLoom adattárolási szolgáltatását használó projektet Nóra Váradi vezeti. [Source: projects/atlas-archive.md#0]
-
-Retrieved sources — projects/atlas-archive.md#0, vendors/dataloom.md#0.
-
-**Local Graph RAG**
-
-> Nóra Váradi vezeti a Project Atlas Archive-ot, amely a DataLoom Zrt. adattárolási szolgáltatását használja. [Source: projects/atlas-archive.md#0] [Source: vendors/dataloom.md#0]
-
-Retrieved sources — vendors/dataloom.md#0, emails/invoice-allocation.md#0, vendors/clearid.md#0, vendors/safedesk.md#0, projects/atlas-archive.md#0, emails/archive-capacity.md#0, policies/data.md#0, company.md#0, emails/finance-training.md#0, projects/bridge.md#0, incidents/bridge.md#0, incidents/atlas.md#0, vendors/novacloud.md#0, projects/atlas.md#0, projects/beacon-lab.md#0, people/roles.md#1, emails/atlas-window.md#0.
-
-### Q07 — Mely beszállítók szolgáltatásait használja a 2026. szeptember 18-i API-incidens projektje, és mi a feladatuk?
-
-**Vector Standard**
-
-> A források nem neveznek meg beszállítókat, ezért nem áll rendelkezésre elég információ annak megállapításához, hogy mely beszállítók szolgáltatásait használta az incidens projektje, és mi volt a feladatuk. A leírás szerint az Atlas API-kiesését egy telepítéskor bevezetett hibás átjáró-útválasztási szabály okozta, de beszállítói szerepkörökről nem esik szó. [Source: incidents/atlas.md#0]
-
-Retrieved sources — projects/atlas.md#0, incidents/atlas.md#0, projects/atlas-archive.md#0, projects/beacon.md#0.
-
-**Vector Multi-step**
-
-> Nincs elegendő információ a korpuszban.
-
-Retrieved sources — incidents/atlas.md#0, incidents/atlas-archive.md#0, incidents/bridge.md#0, projects/atlas.md#0.
-
-**Reviewed Graph RAG**
-
-> A Project Atlas a következő beszállítók szolgáltatásait használja:
->
-> - **SafeDesk Kft.** – riasztásfigyelést biztosít. [Source: vendors/safedesk.md#0]
-> - **NovaCloud Ltd.** – a menedzselt API-átjáró üzemeltetését végzi. [Source: vendors/novacloud.md#0]
-
-Retrieved sources — incidents/atlas.md#0, vendors/novacloud.md#0, vendors/safedesk.md#0.
-
-**Local Graph RAG**
-
-> A 2026. szeptember 18-i API-incidens a Project Atlas projektet érintette. [Source: incidents/atlas.md#0] A projekthez két beszállító szolgáltatásai kapcsolódnak:
->
-> - **SafeDesk Kft.** – riasztásfigyelést biztosít a Project Atlas számára. [Source: vendors/safedesk.md#0]
-> - **NovaCloud Ltd.** – a Project Atlas menedzselt API-átjárójának tárhelyét biztosítja; a szolgáltatás az átjárókörnyezetet, a tanúsítványok karbantartását és az üzembe helyezési időszakok alatti kijelölt eszkalációs útvonalat is magában foglalja. [Source: vendors/novacloud.md#0]
-
-Retrieved sources — incidents/atlas.md#0, incidents/beacon.md#0, vendors/clearid-audit.md#0, vendors/safedesk.md#0, vendors/novacloud.md#0, projects/atlas.md#0, vendors/greenwire.md#0, projects/beacon.md#0, emails/atlas-window.md#0, people/roles.md#2, projects/bridge-north.md#0, incidents/bridge-north.md#0, policies/access.md#0, company.md#0, policies/vendors.md#0, emails/north-rota.md#0.
-
-### Q08 — Melyik részlegen dolgozik a Project Atlas Archive vezetője?
-
-**Vector Standard**
-
-> A Project Atlas Archive vezetője, Nóra Váradi az Operations részlegen dolgozik. [Source: people/roles.md#3]
-
-Retrieved sources — projects/atlas-archive.md#0, projects/atlas.md#0, vendors/dataloom.md#0, people/roles.md#3.
-
-**Vector Multi-step**
-
-> A Project Atlas Archive vezetője, Nóra Váradi az Operations (Üzemeltetés) részlegen dolgozik. [Source: people/roles.md#3]
-
-Retrieved sources — projects/atlas-archive.md#0, projects/atlas.md#0, vendors/dataloom.md#0, vendors/safedesk.md#0, people/roles.md#3, people/roles.md#0, people/roles.md#4, emails/atlas-window.md#0.
-
-**Reviewed Graph RAG**
-
-> Nóra Váradi, a Project Atlas Archive vezetője az Operations részlegen dolgozik. [Source: people/roles.md#3]
-
-Retrieved sources — people/roles.md#3, projects/atlas-archive.md#0.
-
-**Local Graph RAG**
-
-> A Project Atlas Archive vezetője, Nóra Váradi az Operations részlegen dolgozik. [Source: emails/archive-capacity.md#0]
-
-Retrieved sources — emails/archive-capacity.md#0, projects/atlas-archive.md#0, vendors/dataloom.md#0, emails/atlas-window.md#0, projects/atlas.md#0, emails/north-rota.md#0, company.md#0, vendors/safedesk.md#0, policies/access.md#0, incidents/atlas.md#0, vendors/novacloud.md#0, projects/bridge-north.md#0.
-
-### Q09 — Sorold fel a jóváhagyott projekteket a vezetőjükkel és a tervezett indulási dátumukkal!
-
-**Vector Standard**
-
-> A források nem tartalmazzák, mely projektek jóváhagyottak, ezért ezt nem tudom megbízhatóan megállapítani. A felsorolt projektek vezetői és tervezett indulási dátumai:
->
-> - **Project Beacon** — Réka Kiss; 2027. január 20. [Source: projects/beacon.md#0]
-> - **Project Atlas** — Nóra Varga; 2026. november 15. [Source: projects/atlas.md#0]
-> - **Project Atlas Archive** — Nóra Váradi; 2027. február 12. [Source: projects/atlas-archive.md#0]
-
-Retrieved sources — projects/beacon.md#0, projects/atlas.md#0, people/roles.md#3, projects/atlas-archive.md#0.
-
-**Vector Multi-step**
-
-> A források nem adnak meg teljes listát a jóváhagyott projektekről, ezért csak a projektdokumentumokban szereplő neveket és tervezett indulási dátumokat tudom felsorolni:
->
-> - **Project Beacon** — Réka Kiss; **2027. január 20.** A projekt pénzügyi elfogadása feltételes, tehát a forrás nem igazolja, hogy teljes körűen jóváhagyott. [Source: projects/beacon.md#0] [Source: meetings/beacon-acceptance.md#0]
-> - **Project Atlas** — Nóra Varga; **2026. november 15.** [Source: projects/atlas.md#0]
-> - **Project Beacon Lab** — Péter Varga; **2026. december 15.** [Source: projects/beacon-lab.md#0]
-> - **Project Bridge** — Tamás Fekete; **2026. december 1.** [Source: projects/bridge.md#0]
->
-> A források az Atlas, Beacon Lab és Bridge esetében sem közlik kifejezetten, hogy a projekt jóváhagyott-e.
-
-Retrieved sources — meetings/beacon-acceptance.md#0, projects/beacon.md#0, projects/atlas.md#0, people/roles.md#3, projects/beacon-lab.md#0, vendors/greenwire.md#0, people/roles.md#2, projects/bridge.md#0.
-
-**Reviewed Graph RAG**
-
-> | Projekt | Vezető | Tervezett indulás |
-> |---|---|---|
-> | Project Atlas | Nóra Varga | 2026-11-15 [Source: projects/atlas.md#0] |
-> | Project Atlas Archive | Nóra Váradi | 2027-02-12 [Source: projects/atlas-archive.md#0] |
-> | Project Beacon | Réka Kiss | 2027-01-20 [Source: projects/beacon.md#0] |
-> | Project Beacon Lab | Péter Varga | 2026-12-15 [Source: projects/beacon-lab.md#0] |
-> | Project Bridge | Tamás Fekete | 2026-12-01 [Source: projects/bridge.md#0] |
-> | Project Bridge North | Miklós Fekete | 2027-01-11 [Source: projects/bridge-north.md#0] |
->
-> A források csak a Project Atlas és a Project Bridge esetében nevezik kifejezetten jóváhagyottnak a hatókört; a többi projekt jóváhagyási státuszáról nincs elegendő információ.
-
-Retrieved sources — projects/atlas-archive.md#0, projects/atlas.md#0, projects/beacon-lab.md#0, projects/beacon.md#0, projects/bridge-north.md#0, projects/bridge.md#0.
-
-**Local Graph RAG**
-
-> A forrásokban szereplő projektek vezetői és tervezett indulási dátumai:
->
-> - **Project Atlas Archive** — Nóra Váradi — **2027. február 12.** [Source: projects/atlas-archive.md#0]
-> - **Project Beacon** — Réka Kiss — **2027. január 20.** [Source: projects/beacon.md#0]
-> - **Project Bridge** — Tamás Fekete — **2026. december 1.** [Source: projects/bridge.md#0]
-> - **Project Beacon Lab** — Péter Varga — **2026. december 15.** [Source: projects/beacon-lab.md#0]
-> - **Project Bridge North** — Miklós Fekete — **2027. január 11.** [Source: projects/bridge-north.md#0]
->
-> A források nem jelölik kifejezetten ezeket „jóváhagyott projekteknek”; a felsorolás a projektleírásokban megadott vezetőket és célzott indulási dátumokat tartalmazza.
-
-Retrieved sources — emails/invoice-allocation.md#0, emails/archive-capacity.md#0, incidents/beacon.md#0, meetings/bridge-launch.md#0, projects/atlas-archive.md#0, vendors/greenwire.md#0, projects/beacon.md#0, projects/bridge.md#0, people/roles.md#1, policies/data.md#0, company.md#0, emails/finance-training.md#0, emails/north-rota.md#0, vendors/dataloom.md#0, people/roles.md#2, vendors/clearid.md#0, incidents/bridge.md#0, projects/beacon-lab.md#0, projects/bridge-north.md#0.
-
-### Q10 — Melyik beszállító mely projekteken dolgozik? Különítsd el az üzemeltetési és a hardveres feladatokat is!
-
-**Vector Standard**
-
-> A források nem neveznek meg beszállítókat, és nem rendelik a projekteket beszállítókhoz. Az üzemeltetési és hardveres feladatok szerinti bontáshoz sincs elegendő információ. A rendelkezésre álló leírás csak a vállalat beruházási programjában szereplő területeket sorolja fel: támogatási jegykezelés, beléptetés, irodai hálózat, iratarchiválás, raktári beléptetés és pénzügyi hálózati tesztkörnyezet. [Source: company.md#0]
-
-Retrieved sources — people/roles.md#3, people/roles.md#4, people/roles.md#0, company.md#0.
-
-**Vector Multi-step**
-
-> Nincs elegendő információ a korpuszban.
-
-Retrieved sources — vendors/greenwire.md#0, people/roles.md#3, projects/beacon.md#0, projects/bridge.md#0, company.md#2, company.md#0, people/roles.md#4.
-
-**Reviewed Graph RAG**
-
-> | Beszállító | Projekt(ek) | Feladat |
-> |---|---|---|
-> | **ClearID Audit Kft.** | Project Bridge North | Üzemeltetési jellegű: felügyelt raktári hozzáférések auditja. [Source: vendors/clearid-audit.md#0] |
-> | **ClearID Kft.** | Project Bridge | Személyazonosság- és okmányellenőrzés API-n keresztül. [Source: vendors/clearid.md#0] |
-> | **DataLoom Zrt.** | Project Atlas Archive | Üzemeltetési jellegű: kezelt archívumtárolás és felügyelt visszaállítás. [Source: vendors/dataloom.md#0] |
-> | **GreenWire Zrt.** | Project Beacon; Project Bridge North | **Hardveres feladatok:** hálózati kapcsolók szállítása és eszközkarbantartás. [Source: vendors/greenwire.md#0] |
-> | **NovaCloud Ltd.** | Project Atlas | Üzemeltetési jellegű: kezelt API-átjáró hosztolása, tanúsítvány-karbantartással. [Source: vendors/novacloud.md#0] |
-> | **SafeDesk Kft.** | Project Atlas; Project Beacon Lab | Üzemeltetési jellegű: riasztások felügyelete; a két projekthez tartozó szolgáltatási sor külön van választva. [Source: vendors/safedesk.md#0] |
->
-> A forrás a GreenWire feladatainál egyértelműen hardveres eszközöket nevez meg; a többi felsorolt szolgáltatás üzemeltetési vagy szolgáltatásnyújtási jellegű.
-
-Retrieved sources — vendors/clearid-audit.md#0, vendors/clearid.md#0, vendors/dataloom.md#0, vendors/greenwire.md#0, vendors/novacloud.md#0, vendors/safedesk.md#0.
-
-**Local Graph RAG**
-
-> A megadott részletek alapján:
->
-> - **Üzemeltetési / szolgáltatási feladatok**
->   - **NovaCloud Ltd.** — *Project Atlas*: menedzselt API-gateway-tárhelyet biztosít. [Source: vendors/novacloud.md#0]
->   - **DataLoom Zrt.** — *Project Atlas Archive*: menedzselt archívtárhelyet biztosít. [Source: vendors/dataloom.md#0]
->   - **ClearID Audit Kft.** — *Project Bridge North*: felügyelt raktári hozzáférések terminál-auditját végzi. [Source: vendors/clearid-audit.md#0]
->
-> - **Hardveres feladatok**
->   - A források nem neveznek meg beszállítót, aki a **Project Beacon** irodai hálózatmegújításának hardveres munkáit végezné. A projekt az irodai switchek cseréjét és a berendezések leltározását is magában foglalja, de ezekhez nincs megadva beszállító. [Source: projects/beacon.md#0]
->
-> A megadott részletek nem tartalmaznak további beszállító–projekt kapcsolatot.
-
-Retrieved sources — company.md#0, emails/north-rota.md#0, emails/invoice-allocation.md#0, emails/archive-capacity.md#0, projects/bridge-north.md#0, policies/vendors.md#0, vendors/novacloud.md#0, people/roles.md#2, projects/atlas-archive.md#0, incidents/bridge-north.md#0, vendors/clearid-audit.md#0, policies/data.md#0, emails/finance-training.md#0, projects/beacon.md#0, people/roles.md#1, policies/access.md#0, vendors/dataloom.md#0, projects/beacon-lab.md#0.
-
-### Q11 — Milyen okok álltak a 2026 augusztusa és októbere közötti lezárt incidensek mögött?
-
-**Vector Standard**
-
-> A 2026 augusztusa és októbere közötti lezárt incidensek okai:
->
-> - **2026. augusztus — Project Beacon:** Egy csereként beszerelt hálózati switch hibás firmware-e okozta az időszakos hálózati kieséseket. [Source: incidents/beacon.md#0]
-> - **2026. szeptember — Project Atlas:** A telepítés során bevezetett hibás átjáró-útválasztási szabály okozta az API-kiesést. [Source: incidents/atlas.md#0]
-> - **2026. október — Project Bridge:** A külső személyazonosság-ellenőrző szolgáltatás ismétlődő időtúllépései késleltették a beléptetést. [Source: incidents/bridge.md#0]
-> - **2026. október — Project Atlas Archive:** A dokumentumcsomag jegyzékében használt, az elemző által nem támogatott dátumformátum miatt a csomagot elutasították. [Source: incidents/atlas-archive.md#0]
-
-Retrieved sources — incidents/atlas-archive.md#0, incidents/beacon.md#0, incidents/atlas.md#0, incidents/bridge.md#0.
-
-**Vector Multi-step**
-
-> Nincs elegendő információ a korpuszban.
-
-Retrieved sources — incidents/atlas-archive.md#0, incidents/bridge.md#0, incidents/beacon.md#0, incidents/atlas.md#0.
-
-**Reviewed Graph RAG**
-
-> A 2026 augusztusa és októbere közötti lezárt incidensek okai:
->
-> - **2026. augusztus 25. – Project Beacon:** hibás firmware egy cserehálózati kapcsolón. [Source: incidents/beacon.md#0]
-> - **2026. szeptember 18. – Project Atlas:** telepítéskor bevezetett hibás átjáró-útválasztási szabály. [Source: incidents/atlas.md#0]
-> - **2026. szeptember 30. – Project Bridge North:** kimerült a helyi nyomtatási sor kvótája. [Source: incidents/bridge-north.md#0]
-> - **2026. október 9. – Project Bridge:** ismétlődő időtúllépések a külső személyazonosság-ellenőrző szolgáltatásban. [Source: incidents/bridge.md#0]
-> - **2026. október 16. – Project Beacon Lab:** egy gyakorlófeladat után bekapcsolva maradt egy duplikált riasztási feliratkozás. [Source: incidents/beacon-lab.md#0]
-> - **2026. október 27. – Project Atlas Archive:** a köteg jegyzékében használt, a rendszerrel inkompatibilis dátumformátum. [Source: incidents/atlas-archive.md#0]
-
-Retrieved sources — incidents/atlas-archive.md#0, incidents/atlas.md#0, incidents/beacon-lab.md#0, incidents/beacon.md#0, incidents/bridge-north.md#0, incidents/bridge.md#0.
-
-**Local Graph RAG**
-
-> A 2026 augusztusa és októbere közötti lezárt incidensek okai:
->
-> - **2026. augusztus 25. — Project Beacon:** egy csereként beszerelt hálózati kapcsoló hibás firmware-e okozott időszakos hálózati kimaradásokat. [Source: incidents/beacon.md#0]
-> - **2026. szeptember 30. — Project Bridge North:** kimerült a helyi nyomtatási sor kvótája, ezért nem tudták kinyomtatni az oktatási átadási csomagokat. [Source: incidents/bridge-north.md#0]
-> - **2026. október 27. — Project Atlas Archive:** az átadott csomag jegyzékében nem kompatibilis dátumformátum szerepelt, ezért a rendszer elutasította a tételt. [Source: incidents/atlas-archive.md#0]
-
-Retrieved sources — incidents/beacon.md#0, incidents/atlas-archive.md#0, incidents/bridge-north.md#0, vendors/greenwire.md#0, projects/beacon.md#0, people/roles.md#2, projects/bridge-north.md#0, vendors/clearid-audit.md#0, company.md#0, policies/vendors.md#0, vendors/novacloud.md#0, emails/north-rota.md#0.
-
-### Q12 — Milyen rendszeres felülvizsgálati és megőrzési határidőket kell betartani a külsős hozzáféréseknél, a beszállítóknál és a projektiratoknál?
-
-**Vector Standard**
-
-> A rendelkezésre álló források nem határoznak meg rendszeres felülvizsgálati vagy megőrzési határidőt a külsős hozzáférésekre és a beszállítókra. A projektiratoknál csak a bizalmas projektfájlok megőrzési ideje szerepel: a projekt lezárásától számított 24 hónap. A megőrzési időt elindító eseményt a tulajdonos rögzíti; a dokumentum piszkozatának létrehozási dátuma nem indítja el az órát. [Source: policies/data.md#0]
->
-> A források nem írnak elő rendszeres felülvizsgálati gyakoriságot ezekre a hozzáférésekre, beszállítókra vagy iratokra.
-
-Retrieved sources — people/roles.md#0, policies/data.md#0, projects/beacon.md#0, projects/atlas.md#6.
-
-**Vector Multi-step**
-
-> Nincs elegendő információ a korpuszban.
-
-Retrieved sources — people/roles.md#0, vendors/clearid-audit.md#0, policies/data.md#0, people/roles.md#3.
-
-**Reviewed Graph RAG**
-
-> - **Külsős hozzáférések:** az ideiglenes fiók kezdeti érvényessége legfeljebb **30 nap**; a megújítási kérelmet **5 nappal a lejárat előtt** kell benyújtani. [Source: policies/access.md#0]
-> - **Beszállítók:** a kockázatukat **évente egyszer**, a szolgáltatási teljesítményüket **negyedévente** kell felülvizsgálni. [Source: policies/vendors.md#0]
-> - **Projektiratok:** a bizalmas projektfájlokat a projekt lezárásától számítva **24 hónapig** kell megőrizni. A megőrzési idő kezdetét rögzíteni kell; a piszkozat létrehozási dátuma nem indítja el az időszakot. [Source: policies/data.md#0]
-
-Retrieved sources — policies/access.md#0, policies/data.md#0, policies/vendors.md#0.
-
-**Local Graph RAG**
-
-> A forrásrészletek alapján:
->
-> - **Külsős hozzáférések:** A rendszeres felülvizsgálatukra nincs megadott határidő. A ClearID Audit Kft. terminál-hozzáférési auditot végez a Project Bridge North számára, de a leírás nem közöl auditgyakoriságot. [Source: vendors/clearid-audit.md#0]
-> - **Beszállítók:** A beszállítói kockázatot évente, a szolgáltatási teljesítményt negyedévente kell felülvizsgálni. Minden megállapodásnál rögzíteni kell a belső szerződésfelelőst, valamint a megújítás vagy a fix lejárat dátumát; ezeket külön kell kezelni. [Source: policies/vendors.md#0]
-> - **Projektiratok:** A bizalmas projektfájlokat a projekt lezárásától számítva 24 hónapig kell megőrizni. A nyilvános képzési anyagokat visszavonásuktól számítva 12 hónapig. A megőrzési időt elindító eseményt a tulajdonos rögzíti; a piszkozat létrehozási dátuma egyik határidőt sem indítja el. [Source: policies/data.md#0]
-
-Retrieved sources — policies/data.md#0, vendors/clearid-audit.md#0, incidents/beacon.md#0, meetings/beacon-acceptance.md#3, vendors/greenwire.md#0, projects/beacon.md#0, company.md#0, emails/finance-training.md#0, emails/invoice-allocation.md#0, projects/bridge-north.md#0, incidents/bridge-north.md#0, people/roles.md#2, projects/beacon-lab.md#0, emails/north-rota.md#0, policies/vendors.md#0, vendors/novacloud.md#0.
-
-</details>
-
-The [DEQC research](deqc.md) is a separate experiment.
+The schema, synthetic corpus, 12 questions and review rubric constrain every quality claim. Exact quotations establish provenance. An assessor must still check whether the cited text entails the claim, whether every requested fact is present, and whether an alternative source covers the same fact. Across different graphs even a higher modularity score can reflect changed graph density or isolated components.

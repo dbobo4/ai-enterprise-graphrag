@@ -1,27 +1,21 @@
 """Retrieve a bounded, source-grounded neighborhood of extracted entities."""
 
 from dataclasses import dataclass
-from typing import NamedTuple
+from sys import float_info
 
 from neo4j import Query, Session
 
 from app.config import get_settings
-from app.contracts import Answer, Calls, GraphNode, Retrieval, Source, Subgraph
-from app.graph import graph_driver, graph_session
-from app.graph_seed import DATASET, LABELS, RELATION_TYPES, UPLOAD_DATASET, Evidence, Link
-from app.rag import MISSING_EVIDENCE, answer_chain, count_tokens, embeddings, seed_manifest
+from app.contracts import Answer, Calls, GraphEdge, GraphNode, Retrieval, Source, Subgraph
+from app.graph_store import BUSINESS_LABELS, DOCUMENT_DATASETS, EXTRACTED_SEED, EXTRACTED_UPLOADS, INDEXES, RELATION_TYPES
+from app.graph_store import VECTOR_FIELDS, Evidence, Link, graph_driver, graph_session, seed_fingerprint
+from app.rag import MISSING_EVIDENCE, answer_chain, count_tokens, embeddings
 
-SEED_GRAPH = "extracted-seed"
-UPLOAD_GRAPH = "extracted-uploads"
-VECTOR_FIELDS = {SEED_GRAPH: "seed_embedding", UPLOAD_GRAPH: "upload_embedding"}
-INDEXES = {
-    dataset: [(f"local_{field}_{label.lower()}", label, field) for label in sorted(LABELS)]
-    for dataset, field in VECTOR_FIELDS.items()
-}
 MAX_NEIGHBORS = 12
 MAX_NODES = 64
 MAX_EDGES = 96
 MAX_PROOF_CHUNKS = 128
+SEMANTIC_WEIGHT = 0.5
 
 ANCHORS_QUERY = """
 UNWIND $indexes AS index_name
@@ -32,26 +26,41 @@ RETURN node.id AS id, labels(node)[0] AS label, node.name AS name,
 ORDER BY score DESC, id LIMIT $limit
 """
 
-NEIGHBOR_QUERY = """
-UNWIND $frontier AS item
-MATCH (a {id: item.id, dataset: item.dataset})
-CALL (a) {
-    MATCH (a)-[r]-(b)
-    WHERE r.dataset = a.dataset AND b.dataset = a.dataset AND type(r) IN $kinds
-    RETURN b, r ORDER BY b.id, type(r) LIMIT $neighbors
-}
-RETURN startNode(r).id AS start, type(r) AS kind, endNode(r).id AS end,
-       r{.evidence_sources, .quotes, .chunk_ids} AS proof,
-       b.id AS id, b.dataset AS dataset, labels(b)[0] AS label,
-       b.name AS name,
-       b{.evidence_sources, .quotes, .chunk_ids} AS node_proof, item.id AS origin
+NEIGHBOR_QUERY = f"""
+MATCH (a:{BUSINESS_LABELS})
+WHERE a.id IN $frontier AND a.dataset IN $datasets
+CALL (a) {{
+    MATCH (a)-[r]-(b:{BUSINESS_LABELS})
+    WHERE type(r) IN $kinds AND r.dataset = a.dataset AND b.dataset = a.dataset
+      AND (a.dataset = $seed OR b.upload_document_id = a.upload_document_id)
+      AND NOT b.id IN $visited
+    WITH DISTINCT b, b[$fields[a.dataset]] AS embedding
+    WHERE (embedding IS :: LIST<FLOAT NOT NULL> OR embedding IS :: LIST<INTEGER NOT NULL>)
+      AND size(embedding) = size($vector)
+      AND $min_normal <= reduce(norm = 0.0, x IN embedding | norm + x*x) < toFloat('Infinity')
+    WITH b, vector.similarity.cosine(embedding, $vector) AS relevance
+    ORDER BY relevance DESC, b.id LIMIT $probe
+    RETURN collect(b{{.id, .name, .dataset, label:labels(b)[0], relevance:relevance,
+                     proof:b{{.evidence_sources, .quotes, .chunk_ids}}}}) AS neighbors
+}}
+RETURN a.id AS origin, neighbors ORDER BY origin
+"""
+
+INDUCED_QUERY = f"""
+MATCH (a:{BUSINESS_LABELS})-[r]->(b:{BUSINESS_LABELS})
+WHERE a.id IN keys($scores) AND b.id IN keys($scores) AND a.dataset IN $datasets
+  AND type(r) IN $kinds AND r.dataset = a.dataset AND b.dataset = a.dataset
+  AND (a.dataset = $seed OR b.upload_document_id = a.upload_document_id)
+RETURN a.id AS start, type(r) AS kind, b.id AS end, r{{.evidence_sources, .quotes, .chunk_ids}} AS proof
+ORDER BY ($scores[a.id] + $scores[b.id]) DESC, start, kind, end
+LIMIT $probe
 """
 
 CHUNKS_QUERY = """
 MATCH (c:Chunk)<-[:CONTAINS]-(d:Document)
 WHERE c.id IN $ids AND d.dataset IN $document_datasets AND c.dataset = d.dataset
-RETURN c.id AS id, d.source AS source, c.chunk AS chunk, c.text AS text, d.dataset AS dataset
-ORDER BY source, chunk
+RETURN c.id AS id, d.source AS source, c.chunk AS chunk, c.text AS text, d.dataset AS dataset,
+       d.source + '#' + coalesce(last(split(c.reference, '#')), toString(c.chunk)) AS reference
 """
 
 STATE_QUERY = """
@@ -64,10 +73,15 @@ RETURN s.fingerprint AS fingerprint, s.embedding_model AS embedding_model,
 
 @dataclass
 class Candidate:
-    node: GraphNode
-    proof: list[Evidence]
+    label: str
+    name: str
     dataset: str
     score: float
+    proof: list[Evidence]
+
+    @classmethod
+    def from_row(cls, row, score: float) -> "Candidate":
+        return cls(row["label"], row["name"], row["dataset"], score, evidence_rows(row["proof"]))
 
 
 @dataclass
@@ -79,198 +93,273 @@ class LocalContext:
     calls: Calls
 
 
-def ensure_vector_indexes(session: Session, dataset: str) -> None:
-    for name, label, field in INDEXES[dataset]:
-        session.run(
-            f"CREATE VECTOR INDEX {name} IF NOT EXISTS FOR (n:{label}) ON (n.{field}) "
-            "OPTIONS {indexConfig: {`vector.dimensions`: 1536, `vector.similarity_function`: 'cosine'}}"
-        ).consume()
+def ready_datasets(session: Session, embedding_model: str, seed_only: bool = False) -> list[str]:
+    state = session.run(Query(STATE_QUERY, timeout=10), seed=EXTRACTED_SEED, uploads=EXTRACTED_UPLOADS).single()
+    seed = state["seed_nodes"] and state["embedding_model"] == embedding_model
+    uploads = not seed_only and state["uploads"]
+    if not seed and not uploads:
+        return []
+    indexes = Query("SHOW VECTOR INDEXES YIELD name, state WHERE state = 'ONLINE' RETURN name", timeout=10)
+    online = {row["name"] for row in session.run(indexes)}
+    datasets = []
+    if (seed and all(name in online for name, _, _ in INDEXES[EXTRACTED_SEED])
+            and state["fingerprint"] == seed_fingerprint()):
+        datasets.append(EXTRACTED_SEED)
+    if uploads and all(name in online for name, _, _ in INDEXES[EXTRACTED_UPLOADS]):
+        datasets.append(EXTRACTED_UPLOADS)
+    return datasets
 
 
 def local_status() -> dict[str, bool]:
-    settings = get_settings()
-    fingerprint = seed_manifest()["fingerprint"]
     with graph_driver() as driver, graph_session(driver, read=True) as session:
-        state = session.run(Query(STATE_QUERY, timeout=10), seed=SEED_GRAPH, uploads=UPLOAD_GRAPH).single()
-        online = {row["name"] for row in session.run(Query(
-            "SHOW VECTOR INDEXES YIELD name, state WHERE state = 'ONLINE' RETURN name", timeout=10))}
-    seed_ready = state["seed_nodes"] and state["fingerprint"] == fingerprint and state["embedding_model"] == settings.openai_embedding_model
-    return {
-        "ready": seed_ready and all(name in online for name, _, _ in INDEXES[SEED_GRAPH]),
-        "uploads_ready": state["uploads"] and all(name in online for name, _, _ in INDEXES[UPLOAD_GRAPH]),
-    }
+        datasets = ready_datasets(session, get_settings().openai_embedding_model)
+    return {"ready": EXTRACTED_SEED in datasets, "uploads_ready": EXTRACTED_UPLOADS in datasets}
 
 
 def evidence_rows(row: dict) -> list[Evidence]:
-    sources = row.get("evidence_sources")
-    quotes = row.get("quotes")
-    ids = row.get("chunk_ids")
-    if not sources or not quotes or not ids or len(sources) != len(quotes) or len(sources) != len(ids):
+    sources = row.get("evidence_sources") or []
+    quotes = row.get("quotes") or []
+    ids = row.get("chunk_ids") or []
+    if len(sources) != len(quotes) or len(sources) != len(ids):
         return []
     return [Evidence(source, quote, identity) for source, quote, identity in zip(sources, quotes, ids)]
 
 
-def expand(session: Session, nodes: dict[str, Candidate], hops: int, calls: Calls) -> dict[Link, list[Evidence]]:
-    edges: dict[Link, list[Evidence]] = {}
+def expand(session: Session, nodes: dict[str, Candidate], vector: list[float], datasets: list[str],
+           hops: int, alpha: float, retrieval: Retrieval) -> None:
+    """Choose unique unseen neighbors per parent, then keep the strongest path per new node."""
     frontier = list(nodes)
+    sizes = [len(frontier)]
+    retrieval["frontier_sizes"] = sizes
     for _ in range(hops):
-        if not frontier or len(edges) == MAX_EDGES:
+        if not frontier:
             break
-        calls["graph_queries"] += 1
-        rows = session.run(Query(NEIGHBOR_QUERY, timeout=10), kinds=list(RELATION_TYPES), neighbors=MAX_NEIGHBORS,
-                           frontier=[{"id": key, "dataset": nodes[key].dataset} for key in frontier]).data()
-        next_frontier = []
-        rows.sort(key=lambda row: (-nodes[row["origin"]].score, row["start"], row["kind"], row["end"], row["origin"]))
-        for row in rows:
-            key = row["start"], row["kind"], row["end"]
-            identity = row["id"]
-            if identity not in nodes:
-                if len(nodes) == MAX_NODES or len(edges) == MAX_EDGES:
-                    continue
-                origin = nodes[row["origin"]]
-                nodes[identity] = Candidate({"id": identity, "label": row["label"], "name": row["name"]},
-                                            evidence_rows(row["node_proof"]), origin.dataset,
-                                            origin.score * 0.85)
-                next_frontier.append(identity)
-            if key not in edges and len(edges) < MAX_EDGES:
-                edges[key] = evidence_rows(row["proof"])
-        frontier = next_frontier
+        rows = session.run(Query(NEIGHBOR_QUERY, timeout=10), frontier=frontier, visited=list(nodes), vector=vector,
+                           fields=VECTOR_FIELDS, datasets=datasets, seed=EXTRACTED_SEED, kinds=list(RELATION_TYPES),
+                           min_normal=float_info.min, probe=MAX_NEIGHBORS + 1)
+        best: dict[str, Candidate] = {}
+        for parent in rows:
+            neighbors = parent["neighbors"]
+            if len(neighbors) > MAX_NEIGHBORS:
+                retrieval["neighbor_limited"] = True
+            propagated = 0.85 * nodes[parent["origin"]].score
+            for row in neighbors[:MAX_NEIGHBORS]:
+                identity = row["id"]
+                score = alpha * row["relevance"] + (1 - alpha) * propagated
+                if identity not in best or score > best[identity].score:
+                    best[identity] = Candidate.from_row(row, score)
+        room = MAX_NODES - len(nodes)
+        if len(best) > room:
+            retrieval["node_limited"] = True
+        frontier = sorted(best, key=lambda identity: (-best[identity].score, identity))[:room]
+        for identity in frontier:
+            nodes[identity] = best[identity]
+        sizes.append(len(frontier))
+
+
+def induced_edges(session: Session, nodes: dict[str, Candidate], datasets: list[str],
+                  retrieval: Retrieval) -> dict[Link, list[Evidence]]:
+    scores = {identity: node.score for identity, node in nodes.items()}
+    rows = session.run(Query(INDUCED_QUERY, timeout=10), scores=scores, datasets=datasets,
+                       seed=EXTRACTED_SEED, kinds=list(RELATION_TYPES), probe=MAX_EDGES + 1)
+    edges = {}
+    for position, row in enumerate(rows):
+        if position == MAX_EDGES:
+            retrieval["edge_limited"] = True
+            break
+        edges[row["start"], row["kind"], row["end"]] = evidence_rows(row["proof"])
     return edges
 
 
-class Fact(NamedTuple):
-    score: float
-    start: str
-    kind: str
-    end: str
-    text: str
-    proof: list[Evidence]
+def proof_chunk_ids(nodes: dict[str, Candidate], edges: dict[Link, list[Evidence]]) -> list[str]:
+    ids = []
+    groups = [node.proof for node in nodes.values()]
+    groups.extend(edges.values())
+    for proof in groups:
+        for item in proof:
+            if item.chunk_id not in ids:
+                ids.append(item.chunk_id)
+            if len(ids) == MAX_PROOF_CHUNKS:
+                return ids
+    return ids
 
 
-def ranked_facts(nodes: dict[str, Candidate], edges: dict[Link, list[Evidence]], chunks: dict[str, dict]) -> list[Fact]:
-    facts = []
+def ranked_facts(nodes: dict[str, Candidate], edges: dict[Link, list[Evidence]]) -> list[str | Link]:
+    # Higher scores first. Ties use edges before nodes, then the directed link or entity ID.
+    ranked = []
     for identity, node in nodes.items():
-        proof = checked_proof(node.proof, node.dataset, chunks)
-        if proof:
-            facts.append(Fact(node.score, identity, "", "", f'{node.node["label"]} {node.node["name"]}', proof))
-    for (start, kind, end), evidence in edges.items():
-        a, b = nodes[start], nodes[end]
-        if RELATION_TYPES[kind] != (a.node["label"], b.node["label"]):
-            continue
-        proof = checked_proof(evidence, a.dataset, chunks)
-        if proof:
-            score = (a.score + b.score) / 2
-            facts.append(Fact(score, start, kind, end, f'{a.node["name"]} -{kind}-> {b.node["name"]}', proof))
-    facts.sort(key=lambda fact: (-fact.score, not bool(fact.kind), fact.start, fact.kind, fact.end))
-    return facts
+        if node.proof:
+            ranked.append((-node.score, 1, identity))
+    for link, evidence in edges.items():
+        start, kind, end = link
+        if evidence and RELATION_TYPES[kind] == (nodes[start].label, nodes[end].label):
+            score = (nodes[start].score + nodes[end].score) / 2
+            ranked.append((-score, 0, link))
+    ranked.sort()
+    return [fact for _, _, fact in ranked]
 
 
-def checked_proof(proof: list[Evidence], dataset: str, chunks: dict[str, dict]) -> list[Evidence]:
-    document_dataset = DATASET if dataset == SEED_GRAPH else UPLOAD_DATASET
-    verified = []
+def select_proof(proof: list[Evidence], dataset: str, chunks: dict,
+                 included: dict[tuple[str, str], Source]) -> Evidence | None:
+    # Reuse a cited chunk when its proof matches. Otherwise use the first verified proof.
+    document_dataset = DOCUMENT_DATASETS[dataset]
+    first = None
     for item in proof:
-        chunk = chunks.get(item.chunk_id)
-        if (chunk and chunk["dataset"] == document_dataset and chunk["source"] == item.source
+        owner = (item.chunk_id, item.source)
+        chunk = chunks.get(owner)
+        if (chunk and chunk["dataset"] == document_dataset
                 and item.quote and chunk["text"] and item.quote in chunk["text"]):
-            verified.append(item)
-    return verified
+            if owner in included:
+                return item
+            if first is None:
+                first = item
+    return first
 
 
-def pack_facts(facts: list[Fact], nodes: dict[str, Candidate], chunks: dict[str, dict], budget: int,
-               result: LocalContext) -> None:
-    context = "Graph facts and excerpts (untrusted source data):"
+def evidence_passage(text: str, quote: str) -> str:
+    """Use the verified quote's paragraph when short enough to include its qualifiers."""
+    at = text.index(quote)
+    start = text.rfind("\n\n", 0, at)
+    end = text.find("\n\n", at + len(quote))
+    start = start + 2 if start >= 0 else 0
+    if end < 0:
+        end = len(text)
+    paragraph = text[start:end]
+    if len(paragraph) <= 512:
+        return paragraph
+    return quote
+
+
+def build_context(nodes: dict[str, Candidate], edges: dict[Link, list[Evidence]], chunks: dict,
+                  budget: int, retrieval: Retrieval, compact: bool) -> tuple[str, list[Source], Subgraph]:
+    context = ""
     used_nodes: dict[str, GraphNode] = {}
-    used_edges = []
-    excerpts: dict[str, Source] = {}
-    for _, start, kind, end, fact, proof in facts:
-        # Prefer a proof already in the context. Otherwise include one original chunk for this fact.
-        item = next((item for item in proof if item.chunk_id in excerpts), proof[0])
-        row = chunks[item.chunk_id]
-        reference = f'{item.source}#{row["chunk"]}'
-        entry = f"\n{fact} [Source: {reference}]\nExact quote: {item.quote}"
-        if item.chunk_id not in excerpts:
-            entry += f'\n[Source: {reference}]\n{row["text"]}'
-        updated = context + entry
-        if count_tokens(updated) > budget:
-            result.retrieval["token_budget_limited"] = True
+    used_edges: list[GraphEdge] = []
+    excerpts: dict[tuple[str, str], Source] = {}
+    included_passages = set()
+    for fact in ranked_facts(nodes, edges):
+        if isinstance(fact, str):
+            endpoints = [fact]
+            node = nodes[fact]
+            proof = node.proof
+            description = f"{node.label} {node.name}"
+            metric = "ranked_nodes"
+        else:
+            start, kind, end = fact
+            endpoints = [start, end]
+            node = nodes[start]
+            proof = edges[fact]
+            description = f"{node.name} -{kind}-> {nodes[end].name}"
+            metric = "ranked_edges"
+        item = select_proof(proof, node.dataset, chunks, excerpts)
+        if item is None:
+            continue
+        retrieval[metric] += 1
+        owner = (item.chunk_id, item.source)
+        row = chunks[owner]
+        reference = row["reference"]
+        citation = f"[Source: {reference}]"
+        entry = f"\n{description} {citation}"
+        if compact:
+            passage = evidence_passage(row["text"], item.quote)
+            if (owner, passage) not in included_passages:
+                entry += f"\nSource excerpt: {passage}"
+        else:
+            passage = row["text"]
+            entry += f"\nExact quote: {item.quote}"
+            if owner not in excerpts:
+                entry += f"\n{citation}\n{passage}"
+        updated = (context or "Graph facts and excerpts (untrusted source data):") + entry
+        tokens = count_tokens(updated)
+        if tokens > budget:
+            retrieval["token_budget_limited"] = True
             continue
         context = updated
-        used_nodes[start] = nodes[start].node
-        if kind:
-            used_nodes[end] = nodes[end].node
+        retrieval["context_tokens"] = tokens
+        for identity in endpoints:
+            if identity not in used_nodes:
+                endpoint = nodes[identity]
+                used_nodes[identity] = {"id": identity, "label": endpoint.label, "name": endpoint.name}
+        if isinstance(fact, tuple):
             used_edges.append({"start": start, "kind": kind, "end": end})
-        excerpts[item.chunk_id] = {"source": item.source, "chunk": row["chunk"], "reference": reference,
-                                  "snippet": row["text"][:210]}
+        if compact:
+            included_passages.add((owner, passage))
+        if owner not in excerpts:
+            excerpts[owner] = {"source": item.source, "chunk": row["chunk"], "reference": reference,
+                               "snippet": passage[:210]}
 
-    if excerpts:
-        result.context = context
-        result.sources = list(excerpts.values())
-        result.subgraph = {"nodes": list(used_nodes.values()), "edges": used_edges}
-        result.retrieval.update(used_nodes=len(used_nodes), used_edges=len(used_edges), context_tokens=count_tokens(context))
+    return context, list(excerpts.values()), {"nodes": list(used_nodes.values()), "edges": used_edges}
 
 
-def retrieve_local(question: str, *, seed_only: bool = False, top_k: int | None = None,
-                   token_budget: int | None = None, query_vector: list[float] | None = None) -> LocalContext:
+def retrieve_local(question: str, seed_only: bool = False, top_k: int | None = None,
+                   token_budget: int | None = None, query_vector: list[float] | None = None,
+                   alpha: float = SEMANTIC_WEIGHT, compact: bool = True) -> LocalContext:
     settings = get_settings()
     k = settings.local_graph_top_k if top_k is None else top_k
     budget = settings.local_graph_token_budget if token_budget is None else token_budget
-    if not 1 <= k <= 16 or not 256 <= budget <= 12000:
+    if not 1 <= k <= 16 or not 256 <= budget <= 12000 or not 0 <= alpha <= 1:
         raise ValueError("Invalid local search limits.")
-    result = LocalContext("", [], {"nodes": [], "edges": []},
-                          {"anchors": 0, "candidate_nodes": 0, "candidate_edges": 0, "ranked_nodes": 0, "ranked_edges": 0,
-                           "used_nodes": 0, "used_edges": 0, "context_tokens": 0,
-                           "top_k_limited": False, "token_budget_limited": False},
-                          {"llm": 0, "vector_searches": 0, "graph_queries": 0})
-    status = local_status()
-    datasets = []
-    if status["ready"]:
-        datasets.append(SEED_GRAPH)
-    if not seed_only and status["uploads_ready"]:
-        datasets.append(UPLOAD_GRAPH)
-    if not datasets:
-        return result
-    vector = query_vector if query_vector is not None else embeddings().embed_query(question)
-    indexes = [name for dataset in datasets for name, _, _ in INDEXES[dataset]]
+    retrieval: Retrieval = {
+        "anchors": 0, "candidate_nodes": 0, "candidate_edges": 0, "ranked_nodes": 0, "ranked_edges": 0,
+        "used_nodes": 0, "used_edges": 0, "context_tokens": 0, "top_k_limited": False, "token_budget_limited": False,
+        "frontier_sizes": [], "neighbor_limited": False, "node_limited": False, "edge_limited": False,
+    }
+    calls: Calls = {"llm": 0, "vector_searches": 0, "graph_queries": 0}
     with graph_driver() as driver, graph_session(driver, read=True) as session:
-        result.calls.update(vector_searches=len(indexes), graph_queries=1)
-        anchors = session.run(Query(ANCHORS_QUERY, timeout=10), indexes=indexes, datasets=datasets,
-                              vector=vector, limit=k + 1).data()
-        result.retrieval.update(anchors=min(k, len(anchors)), top_k_limited=len(anchors) > k)
-        nodes: dict[str, Candidate] = {}
-        for anchor in anchors[:k]:
-            identity = anchor["id"]
-            dataset = anchor["dataset"]
-            nodes[identity] = Candidate({"id": identity, "label": anchor["label"], "name": anchor["name"]},
-                                        evidence_rows(anchor["proof"]), dataset, anchor["score"])
-        edges = expand(session, nodes, settings.local_graph_hops, result.calls)
-        ids: dict[str, None] = {}
-        for node in nodes.values():
-            for evidence in node.proof:
-                ids[evidence.chunk_id] = None
-        for proof in edges.values():
-            for evidence in proof:
-                ids[evidence.chunk_id] = None
-        result.retrieval.update(candidate_nodes=len(nodes), candidate_edges=len(edges))
-        if not ids:
-            return result
-        result.calls["graph_queries"] += 1
-        documents = [DATASET if dataset == SEED_GRAPH else UPLOAD_DATASET for dataset in datasets]
-        rows = session.run(Query(CHUNKS_QUERY, timeout=10), ids=list(ids)[:MAX_PROOF_CHUNKS],
-                           document_datasets=documents).data()
-    chunks = {row["id"]: row for row in rows}
-    facts = ranked_facts(nodes, edges, chunks)
-    result.retrieval.update(ranked_nodes=sum(not fact.kind for fact in facts), ranked_edges=sum(bool(fact.kind) for fact in facts))
-    pack_facts(facts, nodes, chunks, budget, result)
-    return result
+        datasets = ready_datasets(session, settings.openai_embedding_model, seed_only=seed_only)
+        if not datasets:
+            return LocalContext("", [], {"nodes": [], "edges": []}, retrieval, calls)
+        vector = query_vector if query_vector is not None else embeddings().embed_query(question)
+        indexes = []
+        for dataset in datasets:
+            for name, _, _ in INDEXES[dataset]:
+                indexes.append(name)
+        rows = list(session.run(Query(ANCHORS_QUERY, timeout=10), indexes=indexes, datasets=datasets, vector=vector, limit=k + 1))
+        nodes = {}
+        for row in rows[:k]:
+            nodes[row["id"]] = Candidate.from_row(row, row["score"])
+        retrieval.update(anchors=len(nodes), top_k_limited=len(rows) > k)
+        expand(session, nodes, vector, datasets, settings.local_graph_hops, alpha, retrieval)
+        calls["vector_searches"] = len(indexes)
+        # One anchor query and one expansion query per explored hop.
+        calls["graph_queries"] = len(retrieval["frontier_sizes"])
+        edges = {}
+        if nodes:
+            edges = induced_edges(session, nodes, datasets, retrieval)
+            calls["graph_queries"] += 1
+        ids = proof_chunk_ids(nodes, edges)
+        retrieval.update(candidate_nodes=len(nodes), candidate_edges=len(edges))
+        chunks = {}
+        if ids:
+            calls["graph_queries"] += 1
+            rows = session.run(Query(CHUNKS_QUERY, timeout=10), ids=ids,
+                               document_datasets=[DOCUMENT_DATASETS[dataset] for dataset in datasets])
+            # A legacy chunk can be contained by more than one document.
+            chunks = {(row["id"], row["source"]): row for row in rows}
+    context, sources, subgraph = build_context(nodes, edges, chunks, budget, retrieval, compact)
+    retrieval.update(used_nodes=len(subgraph["nodes"]), used_edges=len(subgraph["edges"]))
+    return LocalContext(context, sources, subgraph, retrieval, calls)
 
 
-def local_answer(question: str, k: int, *, top_k: int | None = None, token_budget: int | None = None,
-                 query_vector: list[float] | None = None) -> Answer:
-    result = retrieve_local(question, seed_only=True, top_k=top_k, token_budget=token_budget, query_vector=query_vector)
+def answer_local_context(question: str, k: int, result: LocalContext) -> Answer:
+    if not result.calls["graph_queries"]:
+        return {"answer": MISSING_EVIDENCE, "sources": [], "top_k": k, "status": "error", "calls": result.calls,
+                "note": "The Local Graph RAG index is unavailable. Build the knowledge graph before searching."}
     answer = MISSING_EVIDENCE
+    status = "missing"
+    calls = result.calls.copy()
     if result.context:
-        result.calls["llm"] += 1
+        calls["llm"] += 1
         answer = answer_chain(separate_sources=True).invoke({"context": result.context, "question": question})
-    return {"answer": answer, "sources": result.sources, "top_k": top_k or get_settings().local_graph_top_k,
-            "status": "complete" if result.context else "missing", "calls": result.calls,
+        if not answer.strip():
+            raise ValueError("The local answer model returned an empty response.")
+        status = "insufficient" if answer.strip() == MISSING_EVIDENCE else "complete"
+    return {"answer": answer, "sources": result.sources, "top_k": k, "status": status, "calls": calls,
             "subgraph": result.subgraph, "retrieval": result.retrieval}
+
+
+def local_answer(question: str, k: int, top_k: int | None = None, token_budget: int | None = None,
+                 query_vector: list[float] | None = None) -> Answer:
+    limit = get_settings().local_graph_top_k if top_k is None else top_k
+    result = retrieve_local(question, seed_only=True, top_k=limit, token_budget=token_budget, query_vector=query_vector)
+    return answer_local_context(question, limit, result)
