@@ -9,6 +9,47 @@ from app.graph_store import EntityNode, Evidence
 
 
 class CommunityTests(unittest.TestCase):
+    def test_original_global_evidence_requires_a_matching_report_input_and_citation(self):
+        reference = "source.md#0"
+        used = Evidence("source.md", "A leads Atlas.", "id")
+        unselected = Evidence("source.md", "B leads Beacon.", "id")
+        proof = {"id": {"source": used.source, "reference": reference, "chunk": 0, "snippet": used.quote}}
+        item = communities.Community("a", 0, None, ("a",), isolated=True)
+        nodes = {"a": EntityNode("Person", "A", ["A person"], [used]),
+                 "b": EntityNode("Person", "B", ["A person"], [unselected])}
+        report = communities.CommunityReport(title="Title", summary="Summary", sources=[reference])
+        layout = [{"id": item.id, "level": item.level, "parent": item.parent, "members": ["a"],
+                   "isolated": True, "title": report.title, "summary": report.summary, "chunks": ["id"]}]
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(communities, "get_settings", return_value=Settings(extraction_cache_dir=Path(temp))),
+              patch.object(communities.graph_store, "read_seed_report_layout", return_value=("snapshot", layout)),
+              patch.object(communities.graph_store, "read_community_graph", return_value=("snapshot", nodes, {}, proof)),
+              patch.object(communities, "request_report", return_value=(report, 1))):
+            context, refs, _, _ = communities.report_context(item, nodes, {}, proof, [], {}, communities.REPORT_BUDGET)
+            communities.cached_report(context, refs, communities.REPORT_BUDGET)
+            self.assertEqual(communities.original_report_evidence({"a": [reference]}), [f"[{reference}] {used.quote}"])
+            self.assertIsNone(communities.original_report_evidence({"a": ["other.md#0"]}))
+            layout[0]["summary"] = "Unproven persisted output"
+            self.assertIsNone(communities.original_report_evidence({"a": [reference]}))
+
+    def test_original_passage_admits_unextracted_facts_once_and_keeps_budget(self):
+        reference = "access.md#0"
+        quote = "Temporary Access Policy applies to staff."
+        text = quote + " Access lasts 30 days. Request renewal 5 days before expiry."
+        proof = Evidence("access.md", quote, "id")
+        nodes = {"a": EntityNode("Policy", "Temporary access", ["Access terms"], [proof]),
+                 "b": EntityNode("Limit", "Term", ["Term records"], [proof])}
+        sources = {"id": {"source": proof.source, "reference": reference, "chunk": 0, "snippet": quote, "text": text}}
+        item = communities.Community("community", 0, None, ("a", "b"))
+        before, _, _, _ = communities.report_context(item, nodes, {}, sources, [], {}, 2400, False)
+        after, refs, _, _ = communities.report_context(item, nodes, {}, sources, [], {}, 2400)
+        self.assertNotIn("30 days", before)
+        self.assertEqual(after.count("30 days"), 1)
+        self.assertIn("5 days before expiry", after)
+        self.assertEqual(refs, {reference})
+        self.assertLessEqual(communities.rag.count_tokens(after), 2400)
+        self.assertNotEqual(communities.report_cache_key(after, 2400), communities.report_cache_key(after, 2400, False))
+
     def test_partition_is_deterministic_covers_components_and_uses_weighted_relations(self):
         nodes = {name: EntityNode("Person", name) for name in "abcdefghijk"}
         edges = {}

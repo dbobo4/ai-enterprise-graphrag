@@ -15,6 +15,8 @@ export type SearchDetails = {
   fallback?: "standard";
   routing?: { seconds: number; calls: number; usage?: TokenUsage };
   global_retrieval?: {
+    selection?: "static" | "dynamic" | "hierarchical";
+    selection_calls?: number; reports_considered?: number; map_calls?: number; reduce_calls?: number;
     reports_available: number; reports_selected: number; positive_answers: number; used_answers: number; context_tokens: number;
   };
 };
@@ -117,8 +119,18 @@ function decodeEvent(data: string): ChatEvent {
 }
 
 export async function readChatStream(response: Response, onEvent: (event: ChatEvent) => void, signal: AbortSignal) {
+  if (!response.ok) throw new Error("The answer could not be started.");
+  await readEventStream(response, data => {
+    const event = decodeEvent(data);
+    onEvent(event);
+    if (event.type === "error") throw new Error(event.message);
+    return event.type === "done";
+  }, signal);
+}
+
+export async function readEventStream(response: Response, onData: (data: string) => boolean, signal: AbortSignal) {
   signal.throwIfAborted();
-  if (!response.ok || !response.body) throw new Error("The answer could not be started.");
+  if (!response.body) throw new Error("The response stream is unavailable.");
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -128,7 +140,7 @@ export async function readChatStream(response: Response, onEvent: (event: ChatEv
     while (true) {
       const { value, done } = await reader.read();
       signal.throwIfAborted();
-      if (done) throw new Error("The answer was interrupted.");
+      if (done) throw new Error("The response was interrupted.");
       buffer += decoder.decode(value, { stream: true });
       while (true) {
         const boundary = /\r?\n\r?\n/.exec(buffer);
@@ -140,11 +152,7 @@ export async function readChatStream(response: Response, onEvent: (event: ChatEv
         for (const line of frame.split(/\r?\n/)) {
           if (line.startsWith("data:")) data += line.slice(5).trimStart() + "\n";
         }
-        if (!data) continue;
-        const event = decodeEvent(data);
-        onEvent(event);
-        if (event.type === "error") throw new Error(event.message);
-        if (event.type === "done") return;
+        if (data && onData(data)) return;
       }
     }
   } finally {

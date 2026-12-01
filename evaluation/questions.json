@@ -48,27 +48,92 @@
     "required_sources": ["projects/atlas-archive.md", "people/roles.md"]
   },
   {
-    "id": "Q09", "type": "global",
-    "question": "Sorold fel a jóváhagyott projekteket a vezetőjükkel és a tervezett indulási dátumukkal!",
-    "expected_answer": "Atlas — Nóra Varga, 2026-11-15; Atlas Archive — Nóra Váradi, 2027-02-12; Beacon — Réka Kiss, 2027-01-20; Beacon Lab — Péter Varga, 2026-12-15; Bridge — Tamás Fekete, 2026-12-01; Bridge North — Miklós Fekete, 2027-01-11.",
-    "required_sources": ["projects/atlas.md", "projects/atlas-archive.md", "projects/beacon.md", "projects/beacon-lab.md", "projects/bridge.md", "projects/bridge-north.md"]
+    "id": "Q09",
+    "type": "global",
+    "question": "Hogyan különül el a HelioWorksnél a biztonságos szolgáltatás-helyreállítás az utólagos egyeztetéstől, és miért fontos ez a csapatok közötti felelősség szempontjából?",
+    "expected_answer": "A Project Atlasnál a korábbi útvonal visszaállítása és az új kérések sikeres fogadása állítja helyre a szolgáltatást, míg a sorok egyeztetése és a duplikációk ellenőrzése külön munka. Az üzemeltetési próba is külön kezeli az új kérések elfogadását és az utólagos audit-egyeztetést. A Bridge incidensnél a támogatás a kérésazonosítókat és a szolgáltatás helyreállását ellenőrzi, a HR felügyelt manuális időpontot és követhető státuszt ad. A két fázis szétválasztása pontosabb üzemszünetmérést és egyértelmű felelősséget ad anélkül, hogy az egyeztetés vagy a kézi felülvizsgálat kimaradna.",
+    "required_sources": [
+      "incidents/atlas.md",
+      "meetings/atlas-operations.md",
+      "incidents/bridge.md"
+    ]
   },
   {
-    "id": "Q10", "type": "global",
-    "question": "Melyik beszállító mely projekteken dolgozik? Különítsd el az üzemeltetési és a hardveres feladatokat is!",
-    "expected_answer": "NovaCloud: Atlas API gateway hosting; SafeDesk: Atlas és Beacon Lab riasztásfigyelés; GreenWire: Beacon és Bridge North hálózati eszközök és karbantartás; ClearID Kft.: Bridge személyazonosság-ellenőrzés; DataLoom: Atlas Archive archívumtárolás; ClearID Audit Kft.: Bridge North terminál-hozzáférési audit.",
-    "required_sources": ["vendors/novacloud.md", "vendors/safedesk.md", "vendors/greenwire.md", "vendors/clearid.md", "vendors/dataloom.md", "vendors/clearid-audit.md"]
+    "id": "Q10",
+    "type": "global",
+    "question": "A hálózati eszközök, az incidensek és a beszállítói felülvizsgálat dokumentumai alapján hogyan választja szét a HelioWorks a beszállítás tényét, a műszaki elfogadást és a hibafelelősség megállapítását?",
+    "expected_answer": "A GreenWire esetében az aláírt szállítólevél az átvételt igazolja, a műszaki elfogadáshoz a telepített eszköz sorozatszáma, jóváhagyott firmware-e és műszaki ellenőrzése is kell. A Beacon esete megmutatja, hogy egy azonosított csereeszköz hibás firmware-rel még megszakíthatja a működést. A beszállítói felülvizsgálat a szolgáltatót bevonhatja a javításba, de projektbeli jelenléte nem bizonyít ok-okozati felelősséget. A kiváltó ok jóváhagyása az incidens felelőséé.",
+    "required_sources": [
+      "vendors/greenwire.md",
+      "incidents/beacon.md",
+      "policies/vendors.md"
+    ]
   },
   {
-    "id": "Q11", "type": "global",
-    "question": "Milyen okok álltak a 2026 augusztusa és októbere közötti lezárt incidensek mögött?",
-    "expected_answer": "Beacon: hibás switch firmware; Atlas: hibás gateway routing; Bridge North: betelt helyi nyomtatási kvóta; Bridge: személyazonosság-ellenőrzési időtúllépések; Beacon Lab: megmaradt duplikált riasztási feliratkozás; Atlas Archive: hibás dátumformátum a batch manifestben.",
-    "required_sources": ["incidents/beacon.md", "incidents/atlas.md", "incidents/bridge-north.md", "incidents/bridge.md", "incidents/beacon-lab.md", "incidents/atlas-archive.md"]
+    "id": "Q11",
+    "type": "global",
+    "question": "Milyen közös működési kockázatot jelez az Atlas és a Bridge incidense, és hogyan mérséklik a csapatok a helyreállítás közbeni ismételt műveletek veszélyét?",
+    "expected_answer": "Mindkét esetben részben működő folyamat mellett akadt el egy külső vagy központi függőség, így egy elfogadott kérés állapota nem volt azonos a sikeres befejezéssel. Atlasnál az útválasztást visszaállították és a várakozó kéréseket sorrendben, duplikációellenőrzéssel játszották vissza. Bridge-nél előbb kérésazonosítót és állapotot ellenőriztek, a felügyelet nélküli ismétlést leállították, korlátozott újrapróbálkozást és felügyelt kézi útvonalat vezettek be. A közös elv a művelet nyomon követése és a kontrollált újraindítás.",
+    "required_sources": [
+      "incidents/atlas.md",
+      "incidents/bridge.md"
+    ]
   },
   {
-    "id": "Q12", "type": "global",
-    "question": "Milyen rendszeres felülvizsgálati és megőrzési határidőket kell betartani a külsős hozzáféréseknél, a beszállítóknál és a projektiratoknál?",
-    "expected_answer": "Külsős fiók: legfeljebb 30 nap, megújítás 5 nappal lejárat előtt. Beszállítói kockázat: évente; szolgáltatási teljesítmény: negyedévente. Bizalmas projektirat: lezárás után 24 hónap; nyilvános oktatási anyag: visszavonás után 12 hónap.",
-    "required_sources": ["policies/access.md", "policies/vendors.md", "policies/data.md"]
+    "id": "Q12",
+    "type": "global",
+    "question": "Mi a közös felelősségi és bizonyítási elv a külsős hozzáférések, a beszállítói megállapodások és a projektiratok teljes életciklusában?",
+    "expected_answer": "A szabályzatok névhez vagy szerepkörhöz kötött felelőst és rögzített eseményt kérnek. A hozzáférést nevezett egyén és belső szponzor igazolja, a megújítás új jóváhagyás, a befejezéskor lezárást rögzítenek. A beszállítónál belső szerződésgazda, elkülönített időpontok és dokumentált szolgáltatási vagy kockázati felülvizsgálat van. Az iratoknál a tulajdonos rögzíti a megőrzést indító eseményt, és törlés előtt ellenőrzik a jogi vagy pénzügyi zárolást. Az időzítést és lezárást így nyomon követhető bizonyítékhoz kötik.",
+    "required_sources": [
+      "policies/access.md",
+      "policies/vendors.md",
+      "policies/data.md"
+    ]
+  },
+  {
+    "id": "Q13", "type": "local",
+    "question": "Milyen két dokumentumot kért Bence Molnár a Project Beacon eszközszállítási díjának felszabadítása előtt?",
+    "expected_answer": "Aláírt szekrényrajzot és egyeztetett sorozatszám-leltárt.",
+    "required_sources": ["meetings/beacon-acceptance.md"]
+  },
+  {
+    "id": "Q14", "type": "local",
+    "question": "Hányadik munkanapon zárja le a Finance a novemberi szolgáltatási számlák költségallokációs csomagját?",
+    "expected_answer": "A negyedik munkanapon.",
+    "required_sources": ["emails/invoice-allocation.md"]
+  },
+  {
+    "id": "Q15", "type": "multi-hop",
+    "question": "Ki vezeti a 2026. október 16-i ismétlődő tesztriasztásokkal érintett projektet, és milyen költséghelyet használ az ő részlege a tesztelési kérelmekhez?",
+    "expected_answer": "A duplikált riasztások a Project Beacon Labban jelentkeztek. Péter Varga vezeti a projektet, és a Finance tesztelési kérelmei az F-27 költséghelyet használják.",
+    "required_sources": ["incidents/beacon-lab.md", "projects/beacon-lab.md", "people/roles.md"]
+  },
+  {
+    "id": "Q16", "type": "multi-hop",
+    "question": "Ki vezeti azt a programot, amelyhez a ClearID Audit Kft. terminál-hozzáférési auditot biztosít, és milyen két adatot kell megadni az illetőhöz tartozó hozzáférési kérelmekben?",
+    "expected_answer": "A ClearID Audit Kft. a Project Bridge North terminál-hozzáférését auditálja. A program vezetője Miklós Fekete. A hozzáférési kérelemnek tartalmaznia kell a műszakot és az állomás számát.",
+    "required_sources": ["vendors/clearid-audit.md", "projects/bridge-north.md", "people/roles.md"]
+  },
+  {
+    "id": "Q17",
+    "type": "global",
+    "question": "Miért nem elegendő egy sikeres tárolói átvétel az archív migráció sikerének igazolására, és hogyan oszlanak meg az ellenőrzés és a kivételkezelés feladatai?",
+    "expected_answer": "A DataLoom nyugtája a tárolóba beérkezést igazolja. A helyi részleg ellenőrzi az olvasható és használható oldalakat, a hozzáféréseket és a tényleges visszaállíthatóságot. Az Operations gyakorlaton ellenőrzik a sorrendet, aláírásokat, jogosultságokat és a megőrzés indító eseményét, a hibás csomag külön marad és új felülvizsgálati aláírás kell. A megőrzési politika az eredeti jóváhagyott irat megőrzését, az eltérés nyomon követését és a törlés előtti zárolásvizsgálatot is előírja.",
+    "required_sources": [
+      "vendors/dataloom.md",
+      "meetings/archive-rehearsal.md",
+      "policies/data.md"
+    ]
+  },
+  {
+    "id": "Q18",
+    "type": "global",
+    "question": "Mi a közös kockázat az irodai és az északi telephelyi onboarding előrehaladásának megítélésében, és eltérően milyen bizonyíték alapján tekinthető teljesítettnek egy lépés?",
+    "expected_answer": "Mindkét folyamatban egy adminisztratív visszajelzés elfedheti, hogy a tényleges lépés még hiányzik. Az irodai Bridge-nél a beküldött adat vagy megjelenés nem helyettesíti a személyazonosság ellenőrzését és a név szerinti fogadó jóváhagyást. Bridge Northnál a jelenléti ív vagy a papíros eljárás megértése nem helyettesíti a felügyelt, névre és állomásra rögzített gyakorlati terminálfeladatot. A befejezetlen feladatot átadják, az egyéni fiók és a megfigyelt teljesítés adja a nyomon követhetőséget.",
+    "required_sources": [
+      "projects/bridge.md",
+      "projects/bridge-north.md",
+      "emails/north-rota.md"
+    ]
   }
 ]

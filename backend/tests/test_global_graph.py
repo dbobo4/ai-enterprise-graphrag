@@ -10,6 +10,7 @@ from langchain_openai import ChatOpenAI
 from pydantic import ValidationError
 
 from app import chat, global_graph, graph_store, main
+from app.contracts import evaluation_evidence
 from app.rag import MISSING_EVIDENCE, VectorIndexUnavailable
 
 
@@ -28,6 +29,25 @@ QUESTION = "Which topics recur across the company?"
 
 
 class GlobalSearchTests(unittest.TestCase):
+    def test_seed_evidence_is_the_exact_reduce_input_and_uses_only_admitted_map_citations(self):
+        state = {}
+        token = evaluation_evidence.set(state)
+        self.addCleanup(evaluation_evidence.reset, token)
+        partial = {
+            "a": global_graph.MapAnswer(answer="Budget tracking", score=80, sources=[FINANCE["reference"]]),
+            "b": global_graph.MapAnswer(answer="Exception tracking", score=40, sources=[RISK["reference"]]),
+            "c": global_graph.MapAnswer(answer="Unverified", score=99, sources=[RISK["reference"]]),
+        }
+        with patch.object(global_graph, "count_tokens", side_effect=len):
+            global_graph.select_answers(REPORTS, partial)
+            self.assertEqual(state, {})
+            context, sources, _ = global_graph.select_answers(REPORTS, partial, token_budget=75, seed_only=True)
+        self.assertEqual(context, "".join(state["context"]))
+        self.assertEqual(list(sources), [FINANCE["reference"]])
+        self.assertEqual(state["admitted_report_refs"], {"a": [FINANCE["reference"]]})
+        self.assertEqual(state["retrieved_sources"], ["finance.md", "risk.md"])
+        self.assertIsNone(state["ranked_sources"])
+
     def test_map_schema_limits_and_usage(self):
         for score in (-1, 101, True, "42"):
             with self.subTest(score=score), self.assertRaises(ValidationError):
@@ -124,6 +144,29 @@ class GlobalSearchTests(unittest.TestCase):
         self.assertEqual(result["status"], "insufficient")
         self.assertEqual(result["sources"], [])
         self.assertEqual(result["calls"]["llm"], 0)
+
+    def test_hierarchical_selection_keeps_terminal_and_parent_only_sources(self):
+        def report(identity, parent, *references):
+            return {"id": identity, "parent": parent, "title": identity, "summary": identity,
+                    "sources": [{"reference": reference} for reference in references]}
+
+        reports = [
+            report("a", None, "a1", "bridge"), report("b", None, "b1"), report("c", None, "c1"),
+            report("a1", "a", "a1"), report("b1", "b", "b1"), report("c1", "c", "c1"),
+        ]
+        batches = []
+
+        def select(question, candidates, seed_only):
+            self.assertEqual(question, "Benefits and finance?")
+            self.assertTrue(seed_only)
+            batches.append([item["id"] for item in candidates])
+            return [item for item in candidates if not item["id"].startswith("c")]
+
+        with patch.object(global_graph, "select_reports", side_effect=select):
+            selected, calls, considered = global_graph.hierarchical_reports("Benefits and finance?", reports, True)
+        self.assertEqual(batches, [["a", "b", "c"], ["a1", "b1"]])
+        self.assertEqual([item["id"] for item in selected], ["a", "a1", "b1"])
+        self.assertEqual((calls, considered), (2, 5))
 
     def test_dynamic_selection_uses_existing_ids_and_stable_report_order(self):
         with patch.object(global_graph, "chat_model") as create:
@@ -251,13 +294,16 @@ class GlobalApiTests(unittest.TestCase):
               patch.object(global_graph, "count_tokens", side_effect=len)):
             route_model.return_value.with_structured_output.return_value.invoke.return_value = router
             model.return_value.with_structured_output.return_value.batch.side_effect = [[mapping], [mapping]]
-            model.return_value.with_structured_output.return_value.invoke.side_effect = [reduced, reduced]
+            selected = global_graph.ReportSelection(ids=["R1"])
+            model.return_value.with_structured_output.return_value.invoke.side_effect = [selected, reduced, selected, reduced]
             for mode in ("global-graph", "auto"):
                 response = client.post("/api/chat/stream", json={"question": QUESTION, "mode": mode})
                 self.assertEqual(response.status_code, 200)
                 events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
                 self.assertEqual([event["type"] for event in events], ["sources", "token", "done"])
                 self.assertEqual(events[0]["sources"], [FINANCE])
+                self.assertEqual(events[0]["global_retrieval"]["selection"], "dynamic")
+                self.assertEqual(events[0]["global_retrieval"]["selection_calls"], 1)
                 if mode == "auto":
                     self.assertEqual(events[0]["routed_mode"], "global-graph")
                 self.assertIn(FINANCE["reference"], events[1]["text"])

@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from qdrant_client import QdrantClient, models
 
 from app import chat, main, rag, evaluation, local_graph
+from app.contracts import evaluation_evidence
 
 VENDOR = Document(page_content="ClearID provides verification services for Project Bridge.", metadata={"source": "vendors/clearid.md", "chunk": 0})
 PROJECT = Document(page_content="Project Bridge is led by Tamás Fekete.", metadata={"source": "projects/bridge.md", "chunk": 0})
@@ -26,6 +27,82 @@ LEADER_FACT = {"value": "Tamás Fekete", "reference": "projects/bridge.md#0", "q
 
 
 class VectorStoreTests(unittest.TestCase):
+    def test_seed_evidence_matches_the_selected_vector_chunks_and_paired_rerank(self):
+        state = {}
+        token = evaluation_evidence.set(state)
+        self.addCleanup(evaluation_evidence.reset, token)
+        vendor = VENDOR.model_copy(update={"metadata": {**VENDOR.metadata, "kind": "seed"}})
+        project = PROJECT.model_copy(update={"metadata": {**PROJECT.metadata, "kind": "seed"}})
+        with (patch.object(rag, "search_chunks", return_value=[vendor, project]) as retrieve,
+              patch.object(rag, "rerank_chunks", return_value=[project, vendor]) as rerank,
+              patch.object(rag, "answer_chain") as generate):
+            generate.return_value.invoke.return_value = "Qualified answer"
+            baseline = rag.answer("Question", 1, seed_only=True, candidate_k=12)
+            retrieve.assert_called_once_with("Question", 12, seed_only=True, filename=None)
+            self.assertEqual(state["context"], rag.source_blocks([VENDOR]))
+            self.assertEqual(state["ranked_sources"], ["vendors/clearid.md"])
+            self.assertEqual(generate.return_value.invoke.call_args.args[0]["context"], "".join(state["context"]))
+            candidates = [Document.model_validate(row) for row in state["vector_candidates"]]
+            reranked = rag.answer("Question", 1, seed_only=True, rerank=True, candidates=candidates)
+            retrieve.assert_called_once()
+            rerank.assert_called_once_with("Question", candidates, True)
+            self.assertEqual(state["context"], rag.source_blocks([PROJECT]))
+            self.assertEqual(state["ranked_sources"], ["projects/bridge.md"])
+            self.assertNotEqual(baseline["sources"], reranked["sources"])
+            rag.answer("Ordinary Chat", 1)
+            self.assertEqual(state["ranked_sources"], ["projects/bridge.md"])
+            with self.assertRaisesRegex(ValueError, "seed candidates"):
+                rag.answer("Question", 1, seed_only=True, rerank=True, candidates=[VENDOR])
+        self.assertNotIn("context", reranked)
+
+    def test_embedding_usage_is_measured_on_seed_evaluation_only(self):
+        state = {}
+        token = evaluation_evidence.set(state)
+        self.addCleanup(evaluation_evidence.reset, token)
+        with patch.object(rag, "OpenAIEmbeddings") as model:
+            encoder = model.return_value
+            encoder.model = "text-embedding-3-small"
+            client = encoder.client
+            client.create.side_effect = [{"usage": {"total_tokens": 9}}, {"usage": None}]
+            rag.embeddings().client.create(input="Chat")
+            self.assertEqual(state, {})
+            measured = rag.embeddings(seed_only=True)
+            client.create.side_effect = [{"usage": {"total_tokens": 9}}, {"usage": None}]
+            measured.client.create(input=[1, 2, 3])
+            self.assertEqual((state["embedding_calls"], state["embedding_tokens"]), (1, 9))
+            measured.client.create(input=[4, 5, 6])
+            self.assertEqual(client.create.call_args.kwargs["input"], [4, 5, 6])
+            self.assertEqual((state["embedding_calls"], state["embedding_tokens"]), (2, None))
+
+    def test_local_fallback_replaces_the_evidence_but_retains_paid_embedding_usage(self):
+        state = {"context": ["Local facts"], "retrieved_sources": ["local.md"],
+                 "ranked_sources": ["local.md"], "embedding_calls": 1, "embedding_tokens": 9}
+        token = evaluation_evidence.set(state)
+        self.addCleanup(evaluation_evidence.reset, token)
+        local = {"answer": rag.MISSING_EVIDENCE, "sources": [], "top_k": 1, "status": "insufficient",
+                 "calls": {"llm": 1, "vector_searches": 1, "graph_queries": 2}}
+        with patch.object(rag, "search_chunks", return_value=[VENDOR]), patch.object(rag, "answer_chain") as generate:
+            generate.return_value.invoke.return_value = "Qualified vector answer"
+            fallback = chat.with_local_fallback("Question", 1, local)
+        self.assertEqual(fallback["fallback"], "standard")
+        self.assertEqual(fallback["calls"], {"llm": 2, "vector_searches": 2, "graph_queries": 2})
+        self.assertEqual(state["context"], rag.source_blocks([VENDOR]))
+        self.assertEqual(state["retrieved_sources"], ["vendors/clearid.md"])
+        self.assertEqual((state["embedding_calls"], state["embedding_tokens"]), (1, 9))
+
+    def test_cost_aware_route_uses_the_same_schema_and_only_receives_the_question(self):
+        with patch.object(chat, "chat_model") as model:
+            structured = model.return_value.with_structured_output
+            structured.return_value.invoke.return_value = {"parsed": chat.RouteReply(route="standard"),
+                                                            "raw": Mock(usage_metadata=None)}
+            mode, metrics = chat.route("Question", cost_aware=True)
+            structured.assert_called_once_with(chat.RouteReply, strict=True, include_raw=True)
+            structured.return_value.invoke.assert_called_once_with(
+                [("system", chat.COST_AWARE_ROUTE_PROMPT), ("human", "Question")]
+            )
+        self.assertEqual(mode, "standard")
+        self.assertEqual(metrics["calls"], 1)
+
     def test_empty_search_counts_only_an_executed_query(self):
         retriever = Mock()
         retriever.invoke.return_value = []
@@ -477,9 +554,9 @@ class StreamApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.json(), answer)
             respond.assert_called_once_with("ClearID project?", 4, filename="Notes.txt")
             respond.reset_mock()
-            evaluated = client.post("/api/evaluate", json={"mode": "multi-step", "top_k": 12}).json()
-            self.assertEqual(evaluated["summary"]["successful"], 12)
-            self.assertEqual(respond.call_count, 12)
+            evaluated = client.post("/api/evaluate", json={"mode": "multi-step", "top_k": 12, "judge": False}).json()
+            self.assertEqual(evaluated["summary"]["successful"], 18)
+            self.assertEqual(respond.call_count, 18)
             for invocation in respond.call_args_list:
                 self.assertEqual(invocation.args[1], 4)
                 self.assertEqual(invocation.kwargs, {"seed_only": True})

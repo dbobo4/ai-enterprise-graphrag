@@ -4,6 +4,8 @@ import argparse
 import json
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
+from copy import deepcopy
 from functools import partial
 from hashlib import sha256
 from itertools import batched
@@ -14,12 +16,14 @@ from time import perf_counter
 import anyio
 import networkx as nx
 import tiktoken
+from anyio.from_thread import start_blocking_portal
 from langchain_core.callbacks import get_usage_metadata_callback
 from langchain_core.documents import Document
+from openai import DefaultAsyncHttpxClient
 
 from app import graph_store, rag
 from app.config import get_settings
-from app.contracts import total_usage
+from app.contracts import GLOBAL_CONTROLS, total_usage
 from app.evaluation import acceptable_modes, evaluate_corpus, evaluate_question, load_questions
 from app.evaluation import run_evaluation, summarize_evaluation
 from app.extraction import ChunkExtraction, Extraction, ExtractionMode, InvalidExtraction, build_graph, extract_chunk, normalized_name
@@ -35,7 +39,7 @@ MODES = {
     "local-graph": "Local Graph RAG",
 }
 PART4_MODES = ("standard", "local-graph", "global-graph")
-GLOBAL_CONTROLS = ("Q09", "Q10", "Q11", "Q12")
+GLOBAL_CONTROL_QUESTIONS = ("Q09", "Q10", "Q11", "Q12")
 COST_QUESTION = "Q10"
 
 
@@ -190,6 +194,17 @@ def save_json(path, data):
 
 def load_json(path):
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def historical_questions(path: Path):
+    if path.name == "questions.json":
+        original = path.with_name("questions.part5-v1.json")
+        if original.is_file():
+            path = original
+    questions = load_questions(path)
+    if len(questions) == 18 and [row["id"] for row in questions] == [f"Q{number:02}" for number in range(1, 19)]:
+        return questions[:12]
+    return questions
 
 
 def chunk_size_measurements(args):
@@ -522,7 +537,7 @@ def write_report(output):
 
 
 async def evaluation_measurements(args):
-    questions = load_questions(args.questions)
+    questions = historical_questions(args.questions)
     runs = {}
     fingerprint = None
     for mode in MODES:
@@ -546,7 +561,7 @@ def context_measurements(args):
         raise ValueError("Supply a different top_k and token budget for the sensitivity runs.")
     if not local_status()["ready"]:
         raise ValueError("Synchronize the extracted seed graph before the context comparison.")
-    questions = load_questions(args.questions)
+    questions = historical_questions(args.questions)
     texts = [question["question"] for question in questions]
     vectors = rag.embeddings().embed_documents(texts)
     query_vectors = dict(zip(texts, vectors, strict=True))
@@ -592,7 +607,7 @@ def feedback_local_measurements(args):
     from app.local_graph import SEMANTIC_WEIGHT, answer_local_context, retrieve_local
 
     settings = get_settings()
-    questions = load_questions(args.questions)
+    questions = historical_questions(args.questions)
     snapshot = graph_store.current_extraction_snapshot()
     if not snapshot or not local_status()["ready"] or not rag.corpus_status()["seed_ready"]:
         raise ValueError("The fixed seed graph and vector index must both be ready.")
@@ -886,7 +901,7 @@ def static_global_measurements(args):
     reports = graph_store.read_community_reports(seed_only=True)
     if not snapshot or graph_store.current_extraction_snapshot() != snapshot:
         raise ValueError("A stable seed knowledge graph and community index are required.")
-    questions = load_questions(args.questions)
+    questions = historical_questions(args.questions)
     model = get_settings().openai_chat_model
     inputs = digest([snapshot, model, reports, questions, MAP_PROMPT, MAP_OUTPUT_TOKENS,
                      MapAnswer.model_json_schema(), REDUCE_PROMPT, REDUCE_TOKEN_BUDGET, REDUCE_OUTPUT_TOKENS,
@@ -908,6 +923,202 @@ def static_global_measurements(args):
         raise ValueError("The seed graph or its reports changed during measurement.")
 
 
+def golden_measurements(args):
+    """Run searches once, then score their saved answers and actual contexts."""
+    from app.evaluation import PRICING, ensure_same_indexes, judge_question, prepare_evaluation
+
+    questions = load_questions(args.questions)
+    if not questions:
+        raise ValueError("The Golden Set is empty.")
+    modes = args.modes or PART4_MODES
+    for mode in modes:
+        respond, metadata = prepare_evaluation(questions, mode)
+        path = args.output / f"golden-{mode}.json"
+        state = load_json(path) or {"identity": metadata, "rows": {}}
+        if state["identity"] != metadata:
+            raise ValueError("Evaluation inputs changed. Choose a separate output directory.")
+        rows = state["rows"]
+        selected = questions[:args.limit] if args.limit else questions
+        if args.export_experiment:
+            if (len(rows) != len(questions) or args.limit or args.search_only
+                    or any(row["result"]["error"] or "metrics" not in row["result"] for row in rows.values())):
+                raise ValueError("Cloud replay requires a completed full Golden Set checkpoint.")
+            from app.observability import run_experiment
+
+            def replay(question):
+                return rows[question["id"]]["result"]
+
+            _, state["observability"] = run_experiment(metadata, questions, replay, mode, replay=True)
+            save_json(path, state)
+            print(f"{mode}: {state['observability']}", flush=True)
+            continue
+        standard = {}
+        local = {}
+        if mode == "standard-rerank":
+            _, baseline_identity = prepare_evaluation(questions, "standard")
+            baseline = load_json(args.output / "golden-standard.json")
+            if not baseline or baseline.get("identity") != baseline_identity:
+                raise ValueError("Run Standard on this Golden Set before its paired reranking control.")
+            standard = baseline["rows"]
+            for question in selected:
+                row = standard.get(question["id"])
+                if row is None or row["result"]["error"] or "vector_candidates" not in row["evidence"]:
+                    raise ValueError(f"{question['id']} needs a saved Standard candidate list before reranking.")
+        elif mode == "pure-local":
+            _, baseline_identity = prepare_evaluation(questions, "local-graph")
+            baseline = load_json(args.output / "golden-local-graph.json")
+            if baseline and baseline.get("identity") == baseline_identity:
+                local = baseline["rows"]
+
+        def find_answer(question):
+            previous = local.get(question["id"])
+            if previous and not previous["result"]["error"] and not previous["result"].get("fallback"):
+                reused = deepcopy(previous)
+                reused["result"]["measurement_source"] = "replayed identical Local search without fallback"
+                return question["id"], reused
+            evidence = {}
+            if standard:
+                baseline_row = standard[question["id"]]
+                candidates = [Document.model_validate(doc) for doc in baseline_row["evidence"]["vector_candidates"]]
+                reranked = partial(rag.answer, seed_only=True, rerank=True, candidates=candidates)
+                result = evaluate_question(question, reranked, mode, evidence=evidence)
+                source = baseline_row["result"]
+                result["measurement_source"] = "fresh answer, replayed candidate retrieval"
+                if "vector_retrieval_seconds" in baseline_row["evidence"]:
+                    result["response_time_seconds"] += baseline_row["evidence"]["vector_retrieval_seconds"]
+                if "embedding_tokens" in source:
+                    result["embedding_tokens"] = source["embedding_tokens"]
+                    result["embedding_calls"] = source["embedding_calls"]
+                    model = metadata["settings"]["embedding_model"]
+                    rate = PRICING["embedding_tariffs"].get(model)
+                    if rate is not None and result.get("cost_usd") is not None:
+                        result["cost_usd"] += source["embedding_tokens"] * rate / 1_000_000
+                    else:
+                        result["cost_usd"] = None
+                else:
+                    result["cost_usd"] = None
+            elif mode == "multi-step":
+                from app.chat import multi_step_answer
+
+                def multi_step(text, k):
+                    token = rag.openai_async_http.set(http_client)
+                    try:
+                        return portal.call(multi_step_answer, text, k)
+                    finally:
+                        rag.openai_async_http.reset(token)
+
+                result = evaluate_question(question, multi_step, mode, evidence=evidence)
+            else:
+                result = evaluate_question(question, respond, mode, evidence=evidence)
+            return question["id"], {"result": result, "evidence": evidence}
+
+        pending = [question for question in selected
+                   if question["id"] not in rows or rows[question["id"]]["result"]["error"]]
+        # A Global question already runs several Map calls in parallel.
+        workers = min(args.workers, 2) if mode in ("global-graph", "auto", "auto-cost") or mode in GLOBAL_CONTROLS else args.workers
+        with ExitStack() as stack:
+            if mode == "multi-step" and pending:
+                # The pool closes on the portal loop, after all question workers finish.
+                portal = stack.enter_context(start_blocking_portal())
+                http_client = stack.enter_context(portal.wrap_async_context_manager(DefaultAsyncHttpxClient()))
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
+            for future in as_completed([pool.submit(find_answer, question) for question in pending]):
+                identity, row = future.result()
+                ensure_same_indexes(mode, metadata)
+                rows[identity] = row
+                save_json(path, state)
+                print(f"{mode} {identity} search {'failed' if row['result']['error'] else 'saved'}", flush=True)
+
+        def score(question):
+            row = rows[question["id"]]
+            result = deepcopy(row["result"])
+            evidence = deepcopy(row["evidence"])
+            judge_question(question, result, evidence)
+            return question["id"], result, evidence
+
+        if not args.search_only:
+            pending = []
+            for question in selected:
+                row = rows[question["id"]]
+                if not row["result"]["error"] and not row.get("judged"):
+                    pending.append(question)
+            with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                for future in as_completed([pool.submit(score, question) for question in pending]):
+                    identity, result, evidence = future.result()
+                    rows[identity]["result"] = result
+                    rows[identity]["evidence"] = evidence
+                    rows[identity]["judged"] = not any(metric.get("error") for metric in result["metrics"].values())
+                    save_json(path, state)
+                    print(f"{mode} {identity} metrics saved", flush=True)
+        ensure_same_indexes(mode, metadata)
+        results = [rows[question["id"]]["result"] for question in questions if question["id"] in rows]
+        state["evaluation"] = summarize_evaluation(results)
+        state["complete"] = len(rows) == len(questions) and all(row.get("judged") for row in rows.values())
+        save_json(path, state)
+
+
+def golden_routing(args):
+    """Measure both router prompts and reuse the exact saved answer of the selected mode."""
+    from app.chat import COST_AWARE_ROUTE_PROMPT, ROUTE_PROMPT, RouteReply, route
+    from app.evaluation import estimate_cost, evaluation_usage, EvaluationUsage, fingerprint, prepare_evaluation
+
+    questions = load_questions(args.questions)
+    baselines = {}
+    for mode in PART4_MODES:
+        _, metadata = prepare_evaluation(questions, mode)
+        saved = load_json(args.output / f"golden-{mode}.json")
+        if (saved.get("identity") != metadata or len(saved["rows"]) != len(questions)
+                or any(row["result"]["error"] or "answer_correctness" not in row["result"].get("metrics", {})
+                       for row in saved["rows"].values())):
+            raise ValueError(f"{mode} needs a complete checkpoint matching the current evaluation.")
+        baselines[mode] = saved
+    inputs = fingerprint([COST_AWARE_ROUTE_PROMPT, ROUTE_PROMPT, RouteReply.model_json_schema(), baselines])
+    path = args.output / "golden-routing.json"
+    state = load_json(path) or {"inputs": inputs, "results": {}}
+    if state["inputs"] != inputs:
+        raise ValueError("The routing comparison inputs changed. Preserve the existing checkpoint separately.")
+
+    def measure(question, cost_aware):
+        usage = EvaluationUsage()
+        token = evaluation_usage.set(usage)
+        try:
+            selected, routing = route(question["question"], cost_aware=cost_aware, seed_only=True)
+        finally:
+            evaluation_usage.reset(token)
+        result = baselines[selected]["rows"][question["id"]]["result"]
+        allowed = acceptable_modes(question)
+        route_cost = None
+        if usage.measured_calls == routing["calls"]:
+            route_cost = estimate_cost(usage.usage, routing["calls"])
+        answer_cost = result.get("cost_usd")
+        cost = route_cost + answer_cost if route_cost is not None and answer_cost is not None else None
+        combined_usage = None
+        if routing.get("usage") and result.get("token_usage"):
+            combined_usage = total_usage([routing["usage"], result["token_usage"]])
+        elif routing.get("usage") and not result["calls"]["llm"]:
+            combined_usage = routing["usage"]
+        return {
+            "mode": selected, "acceptable_modes": allowed, "correct_route": selected in allowed if allowed else None,
+            "routing": routing, "route_cost_usd": route_cost, "cost_usd": cost,
+            "seconds": routing["seconds"] + result["response_time_seconds"], "token_usage": combined_usage,
+            "answer_correctness": result["metrics"]["answer_correctness"]["score"], "payment_scope": "live route only",
+        }
+
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        pending = {}
+        for variant in ("auto", "auto-cost"):
+            rows = state["results"].setdefault(variant, {})
+            for question in questions:
+                key = question["id"]
+                if key not in rows:
+                    pending[pool.submit(measure, question, variant == "auto-cost")] = (variant, key)
+        for future in as_completed(pending):
+            variant, key = pending[future]
+            state["results"][variant][key] = future.result()
+            save_json(path, state)
+            print(f"{variant} {key} route saved", flush=True)
+
+
 def part4_measurements(args):
     from app.chat import route
     from app import local_graph
@@ -916,7 +1127,7 @@ def part4_measurements(args):
     from app.global_graph import SELECT_PROMPT, CitedAnswer, MapAnswer, ReportSelection, select_answers
 
     settings = get_settings()
-    questions = load_questions(args.questions)
+    questions = historical_questions(args.questions)
     question_by_id = {question["id"]: question for question in questions}
     if len(questions) != 12 or len(question_by_id) != 12:
         raise ValueError("Part 4 requires the fixed 12-question evaluation set.")
@@ -1011,7 +1222,7 @@ def part4_measurements(args):
             part4_global_trial(question, reports, maps, saved, save, pool, args.workers,
                                selector=True, replay=(reports, baseline[identity]))
 
-        controls = [identity for identity in question_by_id if identity in GLOBAL_CONTROLS]
+        controls = [identity for identity in question_by_id if identity in GLOBAL_CONTROL_QUESTIONS]
         if COST_QUESTION in controls and "zero_control" not in state:
             phase = baseline[COST_QUESTION]
             reused = phase["map_keys"]
@@ -1040,7 +1251,9 @@ def part4_measurements(args):
                 continue
             variant = alternatives.setdefault(name, {})
             if "all_reports" not in variant:
-                generated, cost = summarize_communities(communities, nodes, edges, verified)
+                generated, cost = summarize_communities(
+                    communities, nodes, edges, verified, include_original=get_settings().community_report_passages
+                )
                 variant["report_cost"] = cost
                 all_reports = {}
                 for community in communities:
@@ -1089,7 +1302,7 @@ def part4_measurements(args):
 
 def cli():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("corpus", "extract", "evaluate", "context", "report", "part4-stats", "static-global",
+    parser.add_argument("command", choices=("corpus", "extract", "evaluate", "golden", "golden-routing", "context", "report", "part4-stats", "static-global",
                                            "part4", "chunk-sizes", "feedback3-local", "local-evidence"))
     parser.add_argument("--replay-only", action="store_true", help="Measure available chunk-size evidence without model calls")
     parser.add_argument("--seed-dir", type=Path, default=rag.SEED_DIR)
@@ -1103,9 +1316,15 @@ def cli():
     parser.add_argument("--token-budget", type=int)
     parser.add_argument("--archive", type=Path, help="Seed extraction archive for the measured graph profile")
     parser.add_argument("--answers", type=Path, help="Import matching measured Standard and Local answers into Part 4")
+    parser.add_argument("--modes", nargs="+", choices=(*PART4_MODES, *GLOBAL_CONTROLS, "pure-local", "multi-step", "standard-rerank", "auto", "auto-cost"))
+    parser.add_argument("--limit", type=int, help="Process only the first N questions for a Golden Set smoke test")
+    parser.add_argument("--search-only", action="store_true", help="Save Golden Set answers and context before running the judges")
+    parser.add_argument("--export-experiment", action="store_true", help="Replay a completed local Golden Set run in Langfuse")
     args = parser.parse_args()
     if not 1 <= args.workers <= 8:
         parser.error("--workers must be between 1 and 8.")
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be positive.")
     rag.SEED_DIR = args.seed_dir
     if args.command == "corpus":
         print(json.dumps(corpus_summary(corpus()), indent=2))
@@ -1115,6 +1334,10 @@ def cli():
         chunk_size_measurements(args)
     elif args.command == "evaluate":
         anyio.run(evaluation_measurements, args)
+    elif args.command == "golden":
+        golden_measurements(args)
+    elif args.command == "golden-routing":
+        golden_routing(args)
     elif args.command == "context":
         context_measurements(args)
     elif args.command in ("feedback3-local", "local-evidence"):

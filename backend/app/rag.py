@@ -1,10 +1,15 @@
-from collections.abc import Iterator
-from contextlib import closing
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, closing
+from contextvars import ContextVar
 from hashlib import sha256
 from pathlib import Path
+from threading import Lock
+from time import perf_counter
+from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 import tiktoken
+from httpx import AsyncClient
 from langchain_core.documents import Document
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
@@ -12,14 +17,23 @@ from langchain_core.vectorstores import VectorStoreRetriever
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_qdrant import QdrantVectorStore
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from openai import DefaultAsyncHttpxClient
 from qdrant_client import QdrantClient, models
 from qdrant_client.http.exceptions import UnexpectedResponse
 
 from app.config import EMBEDDING_SIZE, get_settings
-from app.contracts import Answer, Calls, SeedManifest, Source
+from app.contracts import Answer, Calls, SearchEvidence, SeedManifest, Source, evaluation_evidence
+from app.observability import evaluation_span, langchain_config
+
+openai_async_http: ContextVar[AsyncClient | None] = ContextVar("openai_async_http", default=None)
 
 SEED_DIR = Path("/app/data/seed")
 COLLECTION = "enterprise_seed_text_embedding_3_small_v1"
+RERANK_CANDIDATES = 12
+RERANK_MODEL = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
+RERANK_REVISION = "1427fd652930e4ba29e8149678df786c240d8825"
+_rerank_lock = Lock()
+_reranker = None
 SEED_FILTER = models.Filter(must=[models.FieldCondition(key="metadata.kind", match=models.MatchValue(value="seed"))])
 UPLOAD_KIND = models.FieldCondition(key="metadata.kind", match=models.MatchValue(value="upload"))
 MISSING_EVIDENCE = "Nincs elegendő információ a korpuszban."
@@ -58,9 +72,61 @@ def ensure_collection(db: QdrantClient) -> None:
             raise
 
 
-def embeddings() -> OpenAIEmbeddings:
+def remember_embedding(response, evidence: SearchEvidence, span) -> None:
+    usage = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
+    tokens = None
+    if usage is not None:
+        tokens = usage.get("total_tokens") if isinstance(usage, dict) else usage.total_tokens
+    calls = evidence.get("embedding_calls", 0)
+    if calls == 0:
+        evidence["embedding_tokens"] = tokens
+    elif evidence["embedding_tokens"] is not None and tokens is not None:
+        evidence["embedding_tokens"] += tokens
+    else:
+        evidence["embedding_tokens"] = None
+    evidence["embedding_calls"] = calls + 1
+    if span is not None:
+        span.update(metadata={"model": evidence["embedding_model"], "input_tokens": tokens})
+
+
+@asynccontextmanager
+async def openai_async_scope() -> AsyncIterator[None]:
+    if openai_async_http.get() is not None:
+        yield
+        return
+    async with DefaultAsyncHttpxClient() as client:
+        token = openai_async_http.set(client)
+        try:
+            yield
+        finally:
+            openai_async_http.reset(token)
+
+
+def embeddings(seed_only: bool = False) -> OpenAIEmbeddings:
     settings = get_settings()
-    return OpenAIEmbeddings(model=settings.openai_embedding_model, api_key=settings.openai_api_key, max_retries=0)
+    encoder = OpenAIEmbeddings(model=settings.openai_embedding_model, api_key=settings.openai_api_key, max_retries=0,
+                               http_async_client=openai_async_http.get())
+    evidence = evaluation_evidence.get() if seed_only else None
+    if evidence is not None:
+        # LangChain discards provider usage. Observe its existing SDK calls and keep the same vectors.
+        evidence["embedding_model"] = encoder.model
+        sync_client, async_client = encoder.client, encoder.async_client
+
+        def create(**kwargs):
+            with evaluation_span("query-embedding", True) as span:
+                response = sync_client.create(**kwargs)
+                remember_embedding(response, evidence, span)
+                return response
+
+        async def async_create(**kwargs):
+            with evaluation_span("query-embedding", True) as span:
+                response = await async_client.create(**kwargs)
+                remember_embedding(response, evidence, span)
+                return response
+
+        encoder.client = SimpleNamespace(create=create)
+        encoder.async_client = SimpleNamespace(create=async_create)
+    return encoder
 
 
 def count_tokens(text: str, model: str | None = None) -> int:
@@ -79,9 +145,10 @@ def check_collection(db: QdrantClient) -> None:
         raise RuntimeError(f"Qdrant requires a {EMBEDDING_SIZE}-dimensional cosine vector for this collection.")
 
 
-def store(db: QdrantClient) -> QdrantVectorStore:
+def store(db: QdrantClient, seed_only: bool = False) -> QdrantVectorStore:
     check_collection(db)
-    return QdrantVectorStore(client=db, collection_name=COLLECTION, embedding=embeddings(),
+    encoder = embeddings(seed_only=True) if seed_only and evaluation_evidence.get() is not None else embeddings()
+    return QdrantVectorStore(client=db, collection_name=COLLECTION, embedding=encoder,
                              validate_collection_config=False)
 
 
@@ -239,7 +306,8 @@ def make_retriever(db: QdrantClient, k: int, seed_only: bool = False,
             return None
     elif not db.collection_exists(COLLECTION) or db.count(collection_name=COLLECTION, count_filter=scope, exact=True).count == 0:
         raise VectorIndexUnavailable("Prepare the built-in documents or upload a document before searching.")
-    return store(db).as_retriever(search_kwargs={"k": k, "filter": scope})
+    vector_store = store(db, seed_only=True) if seed_only and evaluation_evidence.get() is not None else store(db)
+    return vector_store.as_retriever(search_kwargs={"k": k, "filter": scope})
 
 
 def source_reference(document: Document) -> str:
@@ -247,11 +315,26 @@ def source_reference(document: Document) -> str:
     return f'{document.metadata["source"]}#{document.metadata["chunk"]}'
 
 
-def source_context(documents: list[Document]) -> str:
+def source_blocks(documents: list[Document]) -> list[str]:
     excerpts = []
     for document in documents:
         excerpts.append(f"\n[Source: {source_reference(document)}]\n{document.page_content}\n")
-    return "".join(excerpts)
+    return excerpts
+
+
+def source_context(documents: list[Document]) -> str:
+    return "".join(source_blocks(documents))
+
+
+def vector_answer_context(documents: list[Document], seed_only: bool, ranked: bool = True,
+                          complete: bool = True) -> str:
+    with evaluation_span("vector-context", seed_only):
+        blocks = source_blocks(documents) if complete else []
+    evidence = evaluation_evidence.get() if seed_only else None
+    if evidence is not None:
+        sources = list(dict.fromkeys(doc.metadata["source"] for doc in documents))
+        evidence.update(context=blocks, retrieved_sources=sources, ranked_sources=sources if ranked else None)
+    return "".join(blocks)
 
 
 def source_citations(documents: list[Document]) -> list[Source]:
@@ -264,7 +347,8 @@ def source_citations(documents: list[Document]) -> list[Source]:
 
 def chat_model(max_tokens: int | None = None) -> ChatOpenAI:
     settings = get_settings()
-    return ChatOpenAI(model=settings.openai_chat_model, api_key=settings.openai_api_key, reasoning_effort="none", max_retries=0, max_tokens=max_tokens)
+    return ChatOpenAI(model=settings.openai_chat_model, api_key=settings.openai_api_key, reasoning_effort="none",
+                      max_retries=0, max_tokens=max_tokens, http_async_client=openai_async_http.get())
 
 
 def answer_chain(*, separate_sources: bool = False):
@@ -278,14 +362,77 @@ def search_chunks(question: str, k: int, *, seed_only: bool = False, filename: s
         retriever = make_retriever(db, k, seed_only, filename=filename)
         if retriever is None:
             return None
-        return retriever.invoke(question)
+        with evaluation_span("vector-retrieval", seed_only):
+            return retriever.invoke(question)
 
 
-def answer(question: str, k: int, *, seed_only: bool = False, filename: str | None = None) -> Answer:
-    documents = search_chunks(question, k, seed_only=seed_only, filename=filename)
+def rerank_chunks(question: str, documents: list[Document], seed_only: bool = False) -> list[Document]:
+    import numpy as np
+    from huggingface_hub import hf_hub_download
+    from onnxruntime import InferenceSession, SessionOptions
+    from tokenizers import Tokenizer
+
+    global _reranker
+    if not documents:
+        return []
+    evidence = evaluation_evidence.get() if seed_only else None
+    with evaluation_span("reranking", seed_only) as span:
+        with _rerank_lock:
+            load_seconds = 0.0
+            if _reranker is None:
+                started = perf_counter()
+                files = {"repo_id": RERANK_MODEL, "revision": RERANK_REVISION, "token": False,
+                         "cache_dir": Path("evaluation/results/reranker")}
+                tokenizer = Tokenizer.from_file(hf_hub_download(filename="tokenizer.json", **files))
+                tokenizer.enable_truncation(max_length=512, strategy="longest_first")
+                tokenizer.enable_padding(pad_id=1, pad_token="<pad>")
+                options = SessionOptions()
+                options.intra_op_num_threads = 2
+                model_path = hf_hub_download(filename="onnx/model_quint8_avx2.onnx", **files)
+                session = InferenceSession(model_path, sess_options=options, providers=["CPUExecutionProvider"])
+                _reranker = tokenizer, session
+                load_seconds = perf_counter() - started
+            tokenizer, session = _reranker
+        started = perf_counter()
+        pairs = [(question, document.page_content) for document in documents]
+        encoded = tokenizer.encode_batch(pairs)
+        inputs = {"input_ids": np.asarray([pair.ids for pair in encoded], dtype=np.int64),
+                  "attention_mask": np.asarray([pair.attention_mask for pair in encoded], dtype=np.int64)}
+        scores = session.run(["logits"], inputs)[0].reshape(-1).tolist()
+        ranked = sorted(zip(scores, documents, strict=True), key=lambda row: row[0], reverse=True)
+        seconds = perf_counter() - started
+        if evidence is not None:
+            evidence.update(rerank_load_seconds=load_seconds, rerank_seconds=seconds)
+        if span is not None:
+            span.update(metadata={"model": RERANK_MODEL, "load_seconds": load_seconds, "inference_seconds": seconds})
+    return [document for _, document in ranked]
+
+
+def answer(question: str, k: int, *, seed_only: bool = False, filename: str | None = None,
+           rerank: bool = False, candidates: list[Document] | None = None, candidate_k: int | None = None) -> Answer:
+    documents = candidates
+    evidence = evaluation_evidence.get() if seed_only else None
+    limit = RERANK_CANDIDATES if rerank else (candidate_k or k)
+    if seed_only and candidates is not None and any(doc.metadata.get("kind") != "seed" for doc in candidates):
+        raise ValueError("A seed comparison requires saved seed candidates.")
+    if documents is None:
+        started = perf_counter()
+        documents = search_chunks(question, limit, seed_only=seed_only, filename=filename)
+        if evidence is not None:
+            evidence["vector_retrieval_seconds"] = perf_counter() - started
     calls: Calls = {"llm": 0, "vector_searches": int(documents is not None), "graph_queries": 0}
+    if evidence is not None and limit > k and documents is not None:
+        evidence["vector_candidates"] = [document.model_dump() for document in documents]
+    if rerank and documents:
+        documents = rerank_chunks(question, documents, seed_only)
+    documents = documents[:k] if documents else []
+    context = vector_answer_context(documents, seed_only)
     if not documents:
         return {"answer": MISSING_EVIDENCE, "sources": [], "top_k": k, "status": "missing", "calls": calls}
     calls["llm"] = 1
-    result = answer_chain().invoke({"context": source_context(documents), "question": question})
+    chain = answer_chain()
+    config = langchain_config("answer-generation", seed_only)
+    if config:
+        chain = chain.with_config(config)
+    result = chain.invoke({"context": context, "question": question})
     return {"answer": result, "sources": source_citations(documents), "top_k": k, "status": "complete", "calls": calls}

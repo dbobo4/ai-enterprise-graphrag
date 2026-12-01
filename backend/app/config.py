@@ -17,6 +17,9 @@ class Settings(BaseSettings):
     openai_embedding_model: Literal["text-embedding-3-small"] = "text-embedding-3-small"
     openai_extraction_model: str | None = Field(default=None, min_length=1)
     extraction_cache_dir: Path = Path("/app/data/.extraction-cache")
+    extraction_mode: Literal["schema", "free"] = "schema"
+    community_report_passages: bool = True
+    global_report_selection: Literal["static", "dynamic", "hierarchical"] = "dynamic"
     graph_chunk_size: int = Field(default=1300, gt=0)
     local_graph_top_k: int = Field(default=4, ge=1, le=16)
     local_graph_hops: int = Field(default=3, ge=1, le=3)

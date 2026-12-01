@@ -4,7 +4,6 @@ import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from pathlib import Path
 from unittest.mock import patch
 
 from langchain_core.documents import Document
@@ -25,55 +24,6 @@ def uploaded(identity: str, index: int = 0, *, chunk_id: str | None = None) -> D
 @unittest.skipUnless(os.getenv("TEST_NEO4J_URI") and os.getenv("TEST_NEO4J_DISPOSABLE") == "yes",
                      "Requires a disposable empty Neo4j instance.")
 class Neo4jIntegrationTests(unittest.TestCase):
-    def test_seed_rechunk_keeps_original_reviewed_evidence_and_exercise_eight(self):
-        settings = Settings(neo4j_uri=os.environ["TEST_NEO4J_URI"],
-                            neo4j_password=os.getenv("TEST_NEO4J_PASSWORD", "enterprise-demo-password"))
-        with (patch.object(graph_store, "get_settings", return_value=settings),
-              graph_store.graph_driver() as driver, graph_store.graph_session(driver) as session,
-              session.begin_transaction() as tx):
-            source = "historical.md"
-            original = [Document(id=f"old-{i}", page_content=text, metadata={
-                "source": source, "document_id": "original", "chunk": i,
-            }) for i, text in enumerate(["August outage.", "The supplier served Atlas.", "Node proof.", "Unused."])]
-            current = [Document(id="new-graph", page_content="Updated source.", metadata={
-                "source": source, "document_id": "original", "chunk": 0, "reference": source + "#graph-2600-260:0",
-            })]
-            old_rows, new_rows = graph_store.document_rows(original), graph_store.document_rows(current)
-            graph_store.write_documents(tx, old_rows)
-            tx.run("""
-                CREATE (i:Incident {id:'incident:atlas', date:'August', dataset:$scope, chunk_ids:['old-2']}),
-                       (p:Project {id:'project:atlas', name:'Atlas', dataset:$scope}),
-                       (v:Vendor {id:'vendor:service', name:'Supplier', dataset:$scope}),
-                       (i)-[:AFFECTS {dataset:$scope, chunk_ids:['old-0'], evidence_sources:[$source], quotes:['August']}]->(p),
-                       (v)-[:SUPPLIES {dataset:$scope, chunk_ids:['old-1'], evidence_sources:[$source], quotes:['supplier']}]->(p)
-                WITH i
-                MATCH (d:Document {source:$source})
-                CREATE (i)-[:SUPPORTED_BY {dataset:$scope}]->(d)
-            """, scope=SEED_DATASET, source=source).consume()
-            exercise = (Path(__file__).parents[1] / "graph.cypher").read_text(encoding="utf-8").split("// 8.")[1].split("\n", 1)[1]
-            before = tx.run(exercise).data()
-            self.assertEqual(len(before), 2)
-            for rows in (new_rows, new_rows, old_rows, new_rows):
-                graph_store.write_documents(tx, rows)
-                self.assertEqual(tx.run(exercise).data(), before)
-            historical = tx.run("""
-                MATCH (:HistoricalDocument {source:$source})-[:CONTAINS]->(c:HistoricalChunk)
-                RETURN c.id AS id ORDER BY id
-            """, source=source).value()
-            self.assertEqual(historical, ["old-0", "old-1", "old-2"])
-            self.assertEqual(tx.run("MATCH (:Document {source:$source})-[:CONTAINS]->(c) RETURN c.id",
-                                    source=source).value(), ["new-graph"])
-            replacement = Document(id="other", page_content="Separate source.", metadata={
-                "source": "other.md", "document_id": "other", "chunk": 0,
-            })
-            graph_store.write_documents(tx, graph_store.document_rows([replacement]))
-            self.assertEqual(tx.run(exercise).data(), before)
-            self.assertEqual(tx.run("""
-                MATCH (:Incident {id:'incident:atlas'})-[r:SUPPORTED_BY]->(d:HistoricalDocument)
-                RETURN d.source AS source, r.dataset AS dataset
-            """).single().data(), {"source": source, "dataset": SEED_DATASET})
-            tx.rollback()
-
     def test_shared_upload_sync_preserves_ids_and_removes_only_owned_obsolete_chunks(self):
         settings = Settings(neo4j_uri=os.environ["TEST_NEO4J_URI"],
                             neo4j_password=os.getenv("TEST_NEO4J_PASSWORD", "enterprise-demo-password"))
@@ -155,6 +105,95 @@ class Neo4jIntegrationTests(unittest.TestCase):
                 """).data()
                 self.assertEqual(current, [{"id": migrated.id, "reference": migrated.metadata["reference"]}])
 
+    def test_updated_seed_evidence_tracks_current_chunks_and_rolls_back_on_invalid_quote(self):
+        settings = Settings(neo4j_uri=os.environ["TEST_NEO4J_URI"],
+                            neo4j_password=os.getenv("TEST_NEO4J_PASSWORD", "enterprise-demo-password"))
+        source = "seed-proof.md"
+        exact_quote = "Mira leads Helio."
+        vector = [1.0] + [0.0] * 1535
+        lead = ("seed-test-person", "LEADS", "seed-test-project")
+
+        def publish(tx, profile, quote=exact_quote):
+            documents = [
+                Document(id=f"{profile}-{index}", page_content=text, metadata={
+                    "source": source, "document_id": "seed-proof", "chunk": index,
+                    "reference": f"{source}#graph-{profile}:{index}",
+                })
+                for index, text in enumerate(["Delivery notes.", exact_quote])
+            ]
+            evidence = graph_store.Evidence(source, quote, documents[1].id)
+            nodes = {
+                lead[0]: graph_store.EntityNode("Person", "Mira", ["Lead"], [evidence], vector),
+                lead[2]: graph_store.EntityNode("Project", "Helio", ["Delivery"], [evidence], vector),
+            }
+            return graph_store.write_extracted(
+                tx, nodes, {lead: [evidence]}, fingerprint=profile, snapshot=profile, document_id=None,
+                documents=graph_store.document_rows(documents),
+            )
+
+        with (patch.object(graph_store, "get_settings", return_value=settings),
+              graph_store.graph_driver() as driver, graph_store.graph_session(driver) as session):
+            session.run("""
+                CREATE (:HistoricalDocument {id:'seed-test-history', dataset:$dataset})
+                       -[:CONTAINS]->(:HistoricalChunk {id:'seed-test-retired', dataset:$dataset, text:'Retired text.'})
+            """, dataset=SEED_DATASET).consume()
+            self.assertTrue(session.execute_write(publish, "2600-260"))
+            self.assertTrue(session.execute_write(publish, "1300-130"))
+            self.assertFalse(session.execute_write(publish, "1300-130"))
+            with self.assertRaisesRegex(ValueError, "missing chunk or quote"):
+                session.execute_write(publish, "650-65", "An unsupported quotation.")
+            row = session.run("""
+                MATCH (doc:Document {source:$source})-[:CONTAINS]->(first:Chunk)-[:NEXT_CHUNK]->(last:Chunk)
+                MATCH (doc)-[:CONTAINS]->(last)
+                MATCH (person:Entity {id:$person, type:'Person'})-[edge:RELATES_TO {kind:'LEADS'}]->(project:Entity {id:$project, type:'Project'})
+                MATCH (run:ExtractionRun {id:$scope})
+                MATCH (:HistoricalDocument {id:'seed-test-history'})-[:CONTAINS]->(retired:HistoricalChunk)
+                RETURN first.id AS first, last.id AS last, last.reference AS reference, last.text AS text,
+                       person.chunk_ids AS entity_sources, edge.chunk_ids AS edge_sources, edge.quotes AS quotes,
+                       run.snapshot AS snapshot, retired.text AS historical_text
+            """, source=source, scope=graph_store.EXTRACTED_SEED, person=lead[0], project=lead[2]).single(strict=True).data()
+            self.assertEqual(row, {
+                "first": "1300-130-0", "last": "1300-130-1", "reference": f"{source}#graph-1300-130:1",
+                "text": exact_quote, "entity_sources": ["1300-130-1"], "edge_sources": ["1300-130-1"],
+                "quotes": [exact_quote], "snapshot": "1300-130", "historical_text": "Retired text.",
+            })
+            self.assertEqual(session.run("""
+                MATCH (c:Chunk {dataset:$dataset}) RETURN c.id AS id ORDER BY id
+            """, dataset=SEED_DATASET).value(), ["1300-130-0", "1300-130-1"])
+
+    def test_z_migration_keeps_legacy_upload_embeddings_relationships_and_owner(self):
+        settings = Settings(neo4j_uri=os.environ["TEST_NEO4J_URI"])
+        scope = graph_store.EXTRACTED_UPLOADS
+        vectors = [1.0] + [0.0] * 1535
+        with (patch.object(graph_store, "get_settings", return_value=settings),
+              graph_store.graph_driver() as driver, graph_store.graph_session(driver) as session):
+            session.run("""
+                CREATE (a:Person {id:'legacy-person', name:'Anna', dataset:$scope, upload_document_id:'legacy',
+                                  upload_embedding:$vector}),
+                       (b:Project {id:'legacy-project', name:'Delivery', dataset:$scope, upload_document_id:'legacy',
+                                   upload_embedding:$vector}),
+                       (a)-[:LEADS {dataset:$scope, quotes:['Anna leads Delivery.'],
+                                   evidence_sources:['legacy.md'], chunk_ids:['legacy-chunk']}]->(b),
+                       (a)-[:LEADS {dataset:$scope, invalid_duplicate:true}]->(b)
+            """, vector=vectors, scope=scope).consume()
+            with self.assertRaisesRegex(ValueError, "duplicate or inconsistent ownership"):
+                graph_store.migrate_knowledge_graph()
+            self.assertEqual(session.run("MATCH (:Person {id:'legacy-person'}) RETURN count(*)").value(), [1])
+            session.run("MATCH ()-[r:LEADS {invalid_duplicate:true}]->() DELETE r").consume()
+            self.assertEqual(graph_store.migrate_knowledge_graph(), {"entities": 2, "relationships": 1})
+            self.assertEqual(graph_store.migrate_knowledge_graph(), {"entities": 0, "relationships": 0})
+            row = session.run("""
+                MATCH (a:Entity {id:'legacy-person'})-[r:RELATES_TO]->(b:Entity {id:'legacy-project'})
+                RETURN a.type AS type, a.upload_document_id AS owner, a.upload_embedding AS vector,
+                       r.kind AS kind, r.quotes AS quotes, r.chunk_ids AS chunks
+            """).single(strict=True).data()
+            self.assertEqual(row, {"type": "Person", "owner": "legacy", "vector": vectors, "kind": "LEADS",
+                                   "quotes": ["Anna leads Delivery."], "chunks": ["legacy-chunk"]})
+            other = graph_store.EntityNode("Meeting", "Foreign owner", embedding=vectors)
+            with self.assertRaisesRegex(ValueError, "belongs to a different document"):
+                session.execute_write(graph_store.write_knowledge_graph, {"legacy-person": other}, {}, "other")
+            self.assertEqual(session.run("MATCH (a:Entity {id:'legacy-person'}) RETURN a.name").value(), ["Anna"])
+
 
 @unittest.skipUnless(os.getenv("TEST_NEO4J_COMMUNITY_URI") and os.getenv("TEST_NEO4J_DISPOSABLE") == "yes",
                      "Requires a separate disposable empty Neo4j instance.")
@@ -175,13 +214,13 @@ class CommunityIndexIntegrationTests(unittest.TestCase):
                       (d:Document {id:$did, source:$source, document_id:$owner, dataset:$dataset}),
                       (c:Chunk {id:$cid, chunk:0, text:$text, dataset:$dataset}),
                       (d)-[:CONTAINS {dataset:$dataset}]->(c),
-                      (:Person {id:$person, name:'Policy owner', description:$text, dataset:$business,
+                      (:Entity {id:$person, type:'Person', name:'Policy owner', description:$text, dataset:$business,
                          upload_document_id:$owner, quotes:[$text], chunk_ids:[$cid], evidence_sources:[$source]})
                 """, scope=scope, did=f"{scope}-d", cid=f"{scope}-c", source=f"{scope}.md", owner=owner,
                     person=f"{scope}-p", text=text, dataset=dataset, business=business).consume()
                 if owner is None:
                     session.run("""
-                        MATCH (d:Document {id:$doc}), (p:Person {id:$person})
+                        MATCH (d:Document {id:$doc}), (p:Entity {id:$person})
                         CREATE (d)-[:CONTAINS]->(:Chunk {id:'seed-child-proof', chunk:1, text:$text, dataset:$dataset})
                         SET p.quotes = p.quotes + [$text, 'fabricated claim'],
                             p.chunk_ids = p.chunk_ids + ['seed-child-proof', 'seed-child-proof'],

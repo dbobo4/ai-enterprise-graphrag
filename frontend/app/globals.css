@@ -35,10 +35,6 @@ button:not(:disabled) { cursor: pointer; }
 .evaluation-table { overflow-x: auto; }
 .evaluation-table table { width: 100%; border-collapse: collapse; text-align: left; }
 .evaluation-table th, .evaluation-table td { padding: 12px; border-bottom: 1px solid #dfe5ee; }
-.evaluation-result { margin-top: 18px; overflow-wrap: anywhere; }
-.answer-comparison { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; }
-.answer-comparison h3 { margin: 16px 0 8px; font-size: 15px; }
-.answer-comparison ul { padding-left: 18px; }
 .optional-comparison, .community-reports { margin-top: 16px; }
 .optional-comparison > summary, .community-reports summary { cursor: pointer; font-weight: 600; }
 .community-reports details { margin-top: 12px; padding-top: 8px; border-top: 1px solid #dfe5ee; overflow-wrap: anywhere; }
@@ -46,10 +42,37 @@ button:not(:disabled) { cursor: pointer; }
 .evaluation-answer { white-space: pre-wrap; line-height: 1.6; }
 .evaluation-error { color: #a12626; }
 .evaluation-actions { display: flex; gap: 12px; flex-wrap: wrap; }
+.evaluation-count { display: block; margin-top: 4px; line-height: 1.4; }
+small.evaluation-count { color: #64748b; }
+.evaluation-metrics { margin-top: 8px; }
+.evaluation-metrics li { margin-bottom: 8px; }
 .used-graph { margin-top: 16px; }
 .used-graph summary { cursor: pointer; font-weight: 600; }
 .used-graph ul { list-style: none; padding: 0; }
 .evidence-link, .evidence-standalone { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
 .evidence-node { display: inline-flex; flex-direction: column; max-width: 100%; padding: 4px 8px; border: 1px solid #dfe5ee; border-radius: 8px; }
 .evidence-node small, .evidence-relation { color: #64748b; font-size: 13px; }
-@media (max-width: 720px) { .answer-comparison { grid-template-columns: 1fr; gap: 0; } }
+
+.evaluation-run h2 { margin: 0 0 8px; font-size: 15px; }
+.evaluation-run section + section { margin-top: 20px; }
+.evaluation-actions { gap: 8px; }
+.evaluation-actions button, .evaluation-progress-heading button { margin: 0; }
+.secondary-button { background: #edf2fb; color: #244b98; }
+.evaluation-results, .evaluation-progress { margin-top: 20px; }
+.evaluation-progress { padding-top: 16px; border-top: 1px solid #dfe5ee; }
+.evaluation-progress-heading { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.evaluation-progress-heading h2, .evaluation-progress-heading p { margin: 0; }
+.evaluation-progress progress { display: block; width: 100%; height: 14px; margin: 10px 0; accent-color: #244b98; }
+.evaluation-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; }
+.evaluation-tile { display: grid; gap: 5px; background: #f5f7fb; color: #172033; border: 1px solid #dfe5ee;
+  margin: 0; padding: 12px; text-align: left; }
+.evaluation-tile:hover, .evaluation-tile:focus-visible { background: #edf2fb; border-color: #244b98; }
+.evaluation-tile small { color: #64748b; font-weight: normal; }
+.evaluation-dialog { width: min(760px, calc(100vw - 28px)); max-height: 88vh; overflow-y: auto;
+  padding: clamp(16px, 4vw, 28px); border: 1px solid #dfe5ee; border-radius: 12px; color: #172033; overflow-wrap: anywhere; }
+.evaluation-dialog::backdrop { background: #17203388; }
+.evaluation-dialog select { max-width: 100%; }
+.evaluation-key-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
+.evaluation-key-metrics div { padding: 10px; border-radius: 8px; background: #f5f7fb; }
+.evaluation-key-metrics dt { font-size: 13px; color: #64748b; }
+.evaluation-key-metrics dd { margin: 5px 0 0; font-weight: 600; }

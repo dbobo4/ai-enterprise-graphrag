@@ -15,6 +15,7 @@ services:
       NEO4J_USERNAME: neo4j
       NEO4J_PASSWORD: ${NEO4J_PASSWORD:-enterprise-demo-password}
       NEO4J_DATABASE: ${NEO4J_DATABASE:-neo4j}
+      TIKTOKEN_CACHE_DIR: /app/evaluation/results/tiktoken
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -22,6 +23,8 @@ services:
       - ./data/seed:/app/data/seed:ro
       - ./data/uploads:/app/data/uploads
       - ./evaluation/questions.json:/app/evaluation/questions.json:ro
+      - ./evaluation/questions.part5-v1.json:/app/evaluation/questions.part5-v1.json:ro
+      - ./evaluation/results:/app/evaluation/results
     depends_on:
       - qdrant
 

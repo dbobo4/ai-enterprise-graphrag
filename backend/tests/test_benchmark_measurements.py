@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -26,6 +27,79 @@ def extraction(chunk, project, supplier):
 
 
 class BenchmarkMeasurementsTests(unittest.TestCase):
+    def test_golden_checkpoint_scores_the_saved_context_without_searching_twice(self):
+        question = {"id": "Q01", "type": "local", "question": "Who leads Atlas?",
+                    "expected_answer": "Anna", "required_sources": ["atlas.md"]}
+        with TemporaryDirectory() as output:
+            args = SimpleNamespace(questions=Path(output) / "questions.json", output=Path(output), workers=1,
+                                   modes=["standard"], limit=None, search_only=True, export_experiment=False)
+            benchmark.save_json(args.questions, [question])
+            import app.evaluation as evaluation
+
+            def search(question, respond, mode, evidence):
+                evidence["context"] = ["Anna leads Atlas."]
+                return {"error": None, "answer": "Anna"}
+
+            def judge(question, result, evidence):
+                self.assertEqual(evidence["context"], ["Anna leads Atlas."])
+                result["metrics"] = {"answer_correctness": {"score": 1.0}}
+
+            with (patch.object(evaluation, "prepare_evaluation", return_value=(None, {"fingerprint": "stable"})),
+                  patch.object(evaluation, "ensure_same_indexes"),
+                  patch.object(benchmark, "evaluate_question", side_effect=search) as retrieval,
+                  patch.object(benchmark, "summarize_evaluation", side_effect=lambda rows: rows),
+                  patch.object(evaluation, "judge_question", side_effect=judge) as judge_call,
+                  patch("builtins.print")):
+                benchmark.golden_measurements(args)
+                self.assertFalse(benchmark.load_json(args.output / "golden-standard.json")["complete"])
+                args.search_only = False
+                benchmark.golden_measurements(args)
+                benchmark.golden_measurements(args)
+                retrieval.assert_called_once()
+                judge_call.assert_called_once()
+            self.assertTrue(benchmark.load_json(args.output / "golden-standard.json")["complete"])
+
+    def test_multistep_cli_reuses_and_closes_its_own_http_pool_on_each_loop(self):
+        from app import chat, evaluation, rag
+
+        question = {"id": "Q01", "type": "multi-hop", "question": "Who leads Atlas?",
+                    "expected_answer": "Anna", "required_sources": ["atlas.md"]}
+        scopes = []
+
+        async def search(question, k, **kwargs):
+            client = rag.openai_async_http.get()
+            self.assertIsNotNone(client)
+            self.assertFalse(client.is_closed)
+            scopes.append((asyncio.get_running_loop(), client))
+            return [], False
+
+        def evaluate(question, respond, mode, evidence):
+            return {**respond(question["question"], 4), "error": None}
+
+        with TemporaryDirectory() as output:
+            args = SimpleNamespace(questions=Path(output) / "questions.json", output=Path(output), workers=2,
+                                   modes=["multi-step"], limit=None, search_only=True, export_experiment=False)
+            benchmark.save_json(args.questions, [question, {**question, "id": "Q02"}])
+            with (patch.object(chat, "multi_step_search", side_effect=search),
+                  patch.object(evaluation, "prepare_evaluation", return_value=(None, {"fingerprint": "stable"})),
+                  patch.object(evaluation, "ensure_same_indexes"),
+                  patch.object(benchmark, "evaluate_question", side_effect=evaluate),
+                  patch.object(benchmark, "summarize_evaluation", side_effect=lambda rows: rows),
+                  patch("builtins.print")):
+                benchmark.golden_measurements(args)
+                args.output = Path(output) / "second"
+                benchmark.golden_measurements(args)
+
+        first_loop, first_client = scopes[0]
+        second_loop, second_client = scopes[2]
+        self.assertEqual(len(scopes), 4)
+        self.assertEqual(scopes[1], (first_loop, first_client))
+        self.assertEqual(scopes[3], (second_loop, second_client))
+        self.assertIsNot(first_loop, second_loop)
+        self.assertIsNot(first_client, second_client)
+        self.assertTrue(first_client.is_closed and second_client.is_closed)
+        self.assertTrue(first_loop.is_closed() and second_loop.is_closed())
+
     def test_scoring_replays_identical_answers_and_rechecks_saved_context(self):
         from app import local_graph
         question = {"id": "Q", "type": "local", "question": "Who leads Atlas?",
@@ -187,7 +261,8 @@ class BenchmarkMeasurementsTests(unittest.TestCase):
 
     def test_context_comparison_embeds_questions_once_and_changes_one_limit_at_a_time(self):
         questions = Path(__file__).resolve().parents[2] / "evaluation/questions.json"
-        texts = [item["question"] for item in benchmark.load_questions(questions)]
+        texts = [item["question"] for item in benchmark.historical_questions(questions)]
+        self.assertEqual(len(texts), 12)
         vectors = [[float(i)] for i in range(len(texts))]
         with TemporaryDirectory() as directory:
             args = SimpleNamespace(questions=questions, output=Path(directory), top_k=2, token_budget=512)

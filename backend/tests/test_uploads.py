@@ -326,7 +326,7 @@ class UploadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rag.answer(TEXT, 4, seed_only=True)
 
-    def test_all_twelve_baseline_results_and_seed_points_survive_upload(self):
+    def test_golden_set_results_and_seed_points_survive_upload(self):
         self.stack.enter_context(patch.object(rag, "SEED_DIR", PROJECT / "data" / "seed"))
         rag.index_seed()
         before_points, _ = self.db.scroll(rag.COLLECTION, limit=1000)
@@ -336,9 +336,9 @@ class UploadTests(unittest.TestCase):
         with patch.object(main, "Path", return_value=PROJECT / "evaluation" / "questions.json"):
             baseline = self.client.post("/api/evaluate").json()
             upload = uploads.upload_document("notes.txt", TEXT.encode())
-            after = self.client.post("/api/evaluate", json={"seed_only": False}).json()
-        self.assertEqual(baseline["summary"]["successful"], 12)
-        self.assertEqual(after["summary"]["successful"], 12)
+            after = self.client.post("/api/evaluate", json={"seed_only": False, "judge": False}).json()
+        self.assertEqual(baseline["summary"]["successful"], 18)
+        self.assertEqual(after["summary"]["successful"], 18)
         self.assertEqual(baseline["summary"]["average_source_coverage"], after["summary"]["average_source_coverage"])
         for previous, current in zip(baseline["results"], after["results"]):
             self.assertEqual(previous["sources"], current["sources"])

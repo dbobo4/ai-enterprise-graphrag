@@ -1,9 +1,13 @@
+import asyncio
 import json
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
+from threading import Event, Lock
 from typing import Annotated
 
+from anyio import to_thread
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, model_validator
@@ -12,7 +16,8 @@ from app.chat import stream_answer
 from app.communities import build_community_index, community_config_key
 from app.config import validate_startup
 from app.contracts import Answer, SearchMode
-from app.evaluation import EvaluationConflict, EvaluationRun, EvaluationUnavailable, Question, evaluate_corpus, load_questions
+from app.evaluation import EvaluationConflict, EvaluationRun, EvaluationUnavailable, Question, Result, evaluate_corpus, golden_set, load_questions
+from app.contracts import EvaluationMode
 from app.graph_store import CommunityIndexUnavailable, community_index_status
 from app.local_graph import local_status
 from app.rag import answer, corpus_status, index_seed
@@ -23,6 +28,9 @@ from app.uploads import MAX_UPLOAD_BYTES, UploadError, UploadExtractionError, Up
 async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     validate_startup()
     yield
+
+
+evaluation_lock = Lock()
 
 
 app = FastAPI(title="Enterprise GraphRAG API", version="0.2.0", lifespan=lifespan)
@@ -45,7 +53,8 @@ class StreamChatRequest(ChatRequest):
 
 
 class EvaluationRequest(BaseModel):
-    system: SearchMode = "standard"
+    system: EvaluationMode = "standard"
+    judge: bool = True
 
 
 @app.get("/api/health")
@@ -97,14 +106,76 @@ def questions() -> list[Question]:
 
 @app.post("/api/evaluate")
 def evaluate(request: EvaluationRequest | None = None) -> EvaluationRun:
-    test_questions = questions()
-    system = request.system if request else "standard"
+    if not evaluation_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another Evaluation is running.")
     try:
-        return evaluate_corpus(test_questions, system)
+        test_questions = questions()
+        if request is None:
+            return evaluate_corpus(test_questions, "standard")
+        return evaluate_corpus(test_questions, request.system, judge=request.judge)
     except EvaluationUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except EvaluationConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    finally:
+        evaluation_lock.release()
+
+
+@app.post("/api/evaluate/stream")
+async def evaluate_stream(request: EvaluationRequest) -> StreamingResponse:
+    test_questions = questions()
+
+    async def events() -> AsyncGenerator[str, None]:
+        if not evaluation_lock.acquire(blocking=False):
+            yield "data: " + json.dumps({"type": "error", "message": "Another Evaluation is running."}) + "\n\n"
+            return
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[dict] = asyncio.Queue()
+        cancelled = Event()
+
+        def send(event: dict) -> None:
+            if not cancelled.is_set():
+                loop.call_soon_threadsafe(queue.put_nowait, event)
+
+        def completed(result: Result) -> None:
+            failed = bool(result["error"]) or any(metric.get("error") for metric in result.get("metrics", {}).values())
+            send({"type": "progress", "failed": failed})
+
+        def run() -> None:
+            try:
+                evaluation = evaluate_corpus(test_questions, request.system, request.judge, completed, cancelled.is_set)
+                terminal = {"type": "done", "evaluation": evaluation}
+            except (EvaluationUnavailable, EvaluationConflict) as exc:
+                terminal = {"type": "error", "message": str(exc)}
+            except InterruptedError:
+                terminal = {"type": "error", "message": "Evaluation was cancelled."}
+            except Exception as exc:
+                logging.getLogger(__name__).error("Evaluation stream failed (%s).", type(exc).__name__)
+                terminal = {"type": "error", "message": "Evaluation could not be completed. Check backend logs."}
+            finally:
+                evaluation_lock.release()
+            send(terminal)
+
+        worker = asyncio.create_task(to_thread.run_sync(run))
+        try:
+            yield "data: " + json.dumps({"type": "start", "total": len(test_questions)}) + "\n\n"
+            while True:
+                event = await queue.get()
+                yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+                if event["type"] in ("done", "error"):
+                    return
+        finally:
+            cancelled.set()
+            if worker.done():
+                worker.result()
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/evaluation/golden-set")
+def evaluation_golden_set() -> dict:
+    return golden_set(questions())
 
 
 @app.post("/api/ingest/upload")

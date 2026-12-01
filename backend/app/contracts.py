@@ -1,10 +1,17 @@
 from collections.abc import Iterable
+from contextvars import ContextVar
 from typing import Literal, NotRequired
 
 from typing_extensions import TypedDict
 
 
 SearchMode = Literal["standard", "multi-step", "local-graph", "global-graph", "auto"]
+GlobalSelection = Literal["static", "dynamic", "hierarchical"]
+GlobalControl = Literal["global-static", "global-dynamic", "global-hierarchical"]
+GLOBAL_CONTROLS: dict[GlobalControl, GlobalSelection] = {
+    "global-static": "static", "global-dynamic": "dynamic", "global-hierarchical": "hierarchical",
+}
+EvaluationMode = SearchMode | GlobalControl | Literal["pure-local", "standard-rerank", "auto-cost"]
 RoutedMode = Literal["standard", "local-graph", "global-graph"]
 EvidenceStatus = Literal["complete", "partial", "missing", "insufficient", "error"]
 
@@ -21,6 +28,7 @@ class CommunityReport(TypedDict):
     title: str
     summary: str
     sources: list[Source]
+    parent: NotRequired[str | None]
 
 
 class GraphNode(TypedDict):
@@ -79,6 +87,11 @@ class Routing(TypedDict):
 
 
 class GlobalRetrieval(TypedDict):
+    selection: NotRequired[GlobalSelection]
+    selection_calls: NotRequired[int]
+    reports_considered: NotRequired[int]
+    map_calls: NotRequired[int]
+    reduce_calls: NotRequired[int]
     reports_available: int
     reports_selected: int
     positive_answers: int
@@ -138,3 +151,23 @@ class SeedManifest(TypedDict):
     chunks: int
     top_k: int
     fingerprint: str
+
+
+class SearchEvidence(TypedDict, total=False):
+    context: list[str]
+    retrieved_sources: list[str]
+    ranked_sources: list[str] | None
+    admitted_report_refs: dict[str, list[str]]
+    original_context: list[str]
+    intermediate_context: list[str]
+    rerank_seconds: float
+    rerank_load_seconds: float
+    vector_candidates: list[dict]
+    vector_retrieval_seconds: float
+    embedding_calls: int
+    embedding_model: str
+    embedding_tokens: int | None
+
+
+# Set only by the seed Evaluation for one question and reset before metrics run.
+evaluation_evidence: ContextVar[SearchEvidence | None] = ContextVar("evaluation_evidence", default=None)

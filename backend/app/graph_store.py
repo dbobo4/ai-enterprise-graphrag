@@ -19,18 +19,12 @@ UPLOAD_DATASET = "uploads"
 EXTRACTED_SEED = "extracted-seed"
 EXTRACTED_UPLOADS = "extracted-uploads"
 DOCUMENT_DATASETS = {EXTRACTED_SEED: SEED_DATASET, EXTRACTED_UPLOADS: UPLOAD_DATASET}
-LABELS = {"Company", "Department", "Person", "Project", "Vendor", "Incident", "Policy"}
-BUSINESS_LABELS = "|".join(sorted(LABELS))
-RELATION_TYPES = {
-    "HAS_DEPARTMENT": ("Company", "Department"), "WORKS_IN": ("Person", "Department"),
-    "LEADS": ("Person", "Project"), "SUPPLIES": ("Vendor", "Project"), "AFFECTS": ("Incident", "Project"),
-    "APPROVES": ("Department", "Policy"), "OWNS_CONTRACT": ("Department", "Vendor"),
-}
 VECTOR_FIELDS = {EXTRACTED_SEED: "seed_embedding", EXTRACTED_UPLOADS: "upload_embedding"}
-INDEXES = {
-    dataset: [(f"local_{field}_{label.lower()}", label, field) for label in sorted(LABELS)]
-    for dataset, field in VECTOR_FIELDS.items()
-}
+INDEXES = {dataset: f"local_entity_{field}" for dataset, field in VECTOR_FIELDS.items()}
+
+
+class ReportSource(Source):
+    text: str
 
 
 class Evidence(NamedTuple):
@@ -128,7 +122,7 @@ def ensure_constraints(session: Session, extraction: bool = False) -> None:
     existing = {row["name"] for row in session.run("SHOW CONSTRAINTS YIELD name")}
     labels = ["Document", "Chunk"]
     if extraction:
-        labels.extend(sorted(LABELS))
+        labels.append("Entity")
         labels.append("ExtractionRun")
     for label in labels:
         name = "extraction_run_id" if label == "ExtractionRun" else f"{label.lower()}_id"
@@ -138,46 +132,76 @@ def ensure_constraints(session: Session, extraction: bool = False) -> None:
 
 def ensure_vector_indexes(session: Session, dataset: str) -> list[str]:
     states = {row["name"]: row["state"] for row in session.run("SHOW VECTOR INDEXES YIELD name, state")}
-    pending = []
-    for name, label, field in INDEXES[dataset]:
-        if name not in states:
-            session.run(f"""
-                CREATE VECTOR INDEX {name} IF NOT EXISTS FOR (n:{label}) ON (n.{field})
-                OPTIONS {{indexConfig: {{`vector.dimensions`: {EMBEDDING_SIZE}, `vector.similarity_function`: 'cosine'}}}}
-            """).consume()
-        if states.get(name) != "ONLINE":
-            pending.append(name)
-    return pending
+    name = INDEXES[dataset]
+    if name not in states:
+        field = VECTOR_FIELDS[dataset]
+        session.run(f"""
+            CREATE VECTOR INDEX {name} IF NOT EXISTS FOR (n:Entity) ON (n.{field})
+            OPTIONS {{indexConfig: {{`vector.dimensions`: {EMBEDDING_SIZE}, `vector.similarity_function`: 'cosine'}}}}
+        """).consume()
+    return [] if states.get(name) == "ONLINE" else [name]
 
 
-def archive_reviewed_sources(tx: ManagedTransaction, retained: list[str]) -> None:
-    """Keep retired seed chunks cited by the historical Cypher exercises."""
-    kinds = "|".join(RELATION_TYPES)
-    tx.run(f"""
-        CALL () {{
-            MATCH (n:{BUSINESS_LABELS} {{dataset:$dataset}})
-            RETURN n.chunk_ids AS cited
-            UNION ALL
-            MATCH ()-[r:{kinds} {{dataset:$dataset}}]->()
-            RETURN r.chunk_ids AS cited
-        }}
-        UNWIND cited AS id
-        WITH DISTINCT id WHERE NOT id IN $retained
-        MATCH (d:Document {{dataset:$dataset}})-[:CONTAINS]->(c:Chunk {{dataset:$dataset, id:id}})
-        MERGE (original:HistoricalDocument {{dataset:$dataset, id:d.id}})
-        ON CREATE SET original = properties(d)
-        MERGE (proof:HistoricalChunk {{dataset:$dataset, id:c.id}})
-        ON CREATE SET proof = properties(c)
-        MERGE (original)-[:CONTAINS {{dataset:$dataset}}]->(proof)
-    """, dataset=SEED_DATASET, retained=retained).consume()
-    tx.run(f"""
-        MATCH (n:{BUSINESS_LABELS} {{dataset:$dataset}})-[r:SUPPORTED_BY]->(d:Document {{dataset:$dataset}})
-        WHERE NOT d.id IN $retained
-        MERGE (original:HistoricalDocument {{dataset:$dataset, id:d.id}})
-        ON CREATE SET original = properties(d)
-        MERGE (n)-[citation:SUPPORTED_BY]->(original)
-        SET citation = properties(r)
-    """, dataset=SEED_DATASET, retained=retained).consume()
+def migrate_knowledge_graph() -> dict[str, int]:
+    """Convert active legacy facts in one transaction, retaining IDs, proofs and memberships."""
+    from app.extraction import LABELS, RELATION_TYPES
+
+    def convert(tx: ManagedTransaction) -> dict[str, int]:
+        params = {"datasets": list(VECTOR_FIELDS), "labels": sorted(LABELS), "kinds": sorted(RELATION_TYPES)}
+        nodes = tx.run("""
+            MATCH (n)
+            WHERE n.dataset IN $datasets AND NOT n:Entity
+            RETURN n.id AS id, [label IN labels(n) WHERE label IN $labels] AS types
+        """, datasets=params["datasets"], labels=params["labels"]).data()
+        for node in nodes:
+            if not node["id"] or len(node["types"]) != 1:
+                raise ValueError("An active legacy entity has no unambiguous ID or type.")
+        expected = tx.run("""
+            MATCH (a)-[r]->(b)
+            WHERE r.dataset IN $datasets AND type(r) IN $kinds
+            WITH a, b, r,
+                 r.dataset = $seed OR (a.upload_document_id IS NOT NULL AND a.upload_document_id = b.upload_document_id) AS same_owner,
+                 EXISTS { (a)-[:RELATES_TO {dataset:r.dataset, kind:type(r)}]->(b) } AS already_converted
+            RETURN a.id AS start, b.id AS end, r.dataset AS scope, type(r) AS kind, count(*) AS copies,
+                   collect(DISTINCT a.dataset) AS start_scopes, collect(DISTINCT b.dataset) AS end_scopes, same_owner, already_converted
+        """, datasets=params["datasets"], kinds=params["kinds"], seed=EXTRACTED_SEED).data()
+        for link in expected:
+            if (link["copies"] != 1 or link["start_scopes"] != [link["scope"]]
+                    or link["end_scopes"] != [link["scope"]] or not link["same_owner"] or link["already_converted"]):
+                raise ValueError("A legacy relationship has duplicate or inconsistent ownership.")
+
+        updated = tx.run("""
+            MATCH (n)
+            WHERE n.dataset IN $datasets AND NOT n:Entity
+            WITH n, [label IN labels(n) WHERE label IN $labels] AS old_labels
+            SET n:Entity, n.type = old_labels[0]
+            REMOVE n:$(old_labels)
+            RETURN count(n) AS total
+        """, datasets=params["datasets"], labels=params["labels"]).single(strict=True)["total"]
+        converted = tx.run("""
+            MATCH (a:Entity)-[old]->(b:Entity)
+            WHERE old.dataset IN $datasets AND type(old) IN $kinds
+            CREATE (a)-[r:RELATES_TO]->(b)
+            SET r = properties(old), r.kind = type(old)
+            DELETE old
+            RETURN count(r) AS total
+        """, datasets=params["datasets"], kinds=params["kinds"]).single(strict=True)["total"]
+        if updated != len(nodes) or converted != len(expected):
+            raise ValueError("Legacy graph conversion did not account for every active fact.")
+        return {"entities": updated, "relationships": converted}
+
+    with graph_driver() as driver, graph_session(driver) as session:
+        ensure_constraints(session, extraction=True)
+        pending = []
+        for dataset in VECTOR_FIELDS:
+            pending.extend(ensure_vector_indexes(session, dataset))
+        migrated = session.execute_write(convert)
+        for name in pending:
+            session.run("CALL db.awaitIndex($name, 60)", name=name).consume()
+        for field in VECTOR_FIELDS.values():
+            for label in sorted(LABELS):
+                session.run(f"DROP INDEX local_{field}_{label.lower()} IF EXISTS").consume()
+        return migrated
 
 
 def write_documents(tx: ManagedTransaction, owners: list[dict], upload: bool = False) -> bool:
@@ -190,10 +214,6 @@ def write_documents(tx: ManagedTransaction, owners: list[dict], upload: bool = F
         for chunk in owner["chunks"]:
             previous[chunk["id"]] = last_id
             last_id = chunk["id"]
-    ids = list(previous)
-    if not upload:
-        ids.extend(owner["properties"]["id"] for owner in owners)
-        archive_reviewed_sources(tx, ids)
     # Lock the document before changing its contents. Older uploads can share chunks.
     stored = tx.run("""
         UNWIND $owners AS owner
@@ -230,13 +250,15 @@ def write_documents(tx: ManagedTransaction, owners: list[dict], upload: bool = F
             DELETE r
             WITH DISTINCT c WHERE NOT EXISTS { (:Document)-[:CONTAINS]->(c) }
             DETACH DELETE c
-        """, id=owner["properties"]["id"], dataset=dataset, ids=ids).consume().counters
+        """, id=owner["properties"]["id"], dataset=dataset, ids=list(previous)).consume().counters
     else:
+        retained = list(previous)
+        retained.extend(owner["properties"]["id"] for owner in owners)
         removed = tx.run("""
             MATCH (n:Document|Chunk {dataset:$dataset})
             WHERE n.id IS NULL OR NOT n.id IN $ids
             DETACH DELETE n
-        """, dataset=dataset, ids=ids).consume().counters
+        """, dataset=dataset, ids=retained).consume().counters
     return bool(stored.nodes_created or stored.relationships_created or stored.relationships_deleted
                 or ordered.relationships_created or ordered.relationships_deleted
                 or removed.nodes_deleted or removed.relationships_deleted)
@@ -265,37 +287,35 @@ def sync_upload(documents: list[Document]) -> bool:
 
 def write_knowledge_graph(tx: ManagedTransaction, nodes: EntityNodes, edges: Edges, document_id: str | None) -> None:
     dataset = extracted_dataset(document_id)
-    by_label = {}
+    rows = []
     for identity, node in nodes.items():
-        if node.label not in LABELS:
-            raise ValueError(f"Unknown node label: {node.label}.")
-        if node.embedding is None:
-            raise ValueError(f"Missing embedding for {identity}.")
-        row = {"id": identity, "name": node.name, "description": node.description,
-               VECTOR_FIELDS[dataset]: node.embedding, **proof_properties(node.evidence)}
-        by_label.setdefault(node.label, []).append(row)
-    for label, rows in by_label.items():
-        tx.run(f"""
-            UNWIND $rows AS row
-            MERGE (n:{label} {{id:row.id, dataset:$dataset}})
-            SET n = row, n.dataset = $dataset, n.upload_document_id = $owner
-        """, rows=rows, dataset=dataset, owner=document_id).consume()
+        if not node.label or node.embedding is None:
+            raise ValueError(f"Missing entity type or embedding for {identity}.")
+        rows.append({"id": identity, "type": node.label, "name": node.name, "description": node.description,
+                     VECTOR_FIELDS[dataset]: node.embedding, **proof_properties(node.evidence)})
+    stored = tx.run("""
+        UNWIND $rows AS row
+        MERGE (n:Entity {id:row.id, dataset:$dataset})
+        ON CREATE SET n.upload_document_id = $owner
+        WITH n, row
+        WHERE ($owner IS NULL AND n.upload_document_id IS NULL) OR n.upload_document_id = $owner
+        SET n = row, n.dataset = $dataset, n.upload_document_id = $owner
+        RETURN count(n) AS total
+    """, rows=rows, dataset=dataset, owner=document_id).single(strict=True)
+    if stored["total"] != len(rows):
+        raise ValueError("An entity ID already belongs to a different document.")
 
-    by_kind = {}
+    links = []
     for (start, kind, end), evidence in edges.items():
-        if not evidence or RELATION_TYPES.get(kind) != (nodes[start].label, nodes[end].label):
+        if not kind or not evidence or start not in nodes or end not in nodes:
             raise ValueError(f"Invalid relationship: {start} {kind} {end}.")
-        row = {"start": start, "end": end, "properties": proof_properties(evidence)}
-        by_kind.setdefault(kind, []).append(row)
-    for kind, rows in by_kind.items():
-        start_label, end_label = RELATION_TYPES[kind]
-        tx.run(f"""
-            UNWIND $rows AS row
-            MATCH (a:{start_label} {{id:row.start, dataset:$dataset}})
-            MATCH (b:{end_label} {{id:row.end, dataset:$dataset}})
-            MERGE (a)-[r:{kind} {{dataset:$dataset}}]->(b)
-            SET r = row.properties, r.dataset = $dataset
-        """, rows=rows, dataset=dataset).consume()
+        links.append({"start": start, "end": end, "kind": kind, "proof": proof_properties(evidence)})
+    tx.run("""
+        UNWIND $links AS link
+        MATCH (a:Entity {id:link.start, dataset:$dataset}), (b:Entity {id:link.end, dataset:$dataset})
+        MERGE (a)-[r:RELATES_TO {dataset:$dataset, kind:link.kind}]->(b)
+        SET r += link.proof
+    """, links=links, dataset=dataset).consume()
 
 
 def extracted_dataset(document_id: str | None) -> str:
@@ -312,7 +332,7 @@ def load_existing_embeddings(session: Session, nodes: EntityNodes, document_id: 
     dataset = extracted_dataset(document_id)
     rows = session.run(f"""
         MATCH (:ExtractionRun {{id:$marker, embedding_model:$model}})
-        MATCH (n:{BUSINESS_LABELS} {{dataset:$dataset}})
+        MATCH (n:Entity {{dataset:$dataset}})
         WHERE n.id IN $ids
         RETURN n.id AS id, n.name AS name, n.description AS description, n.{VECTOR_FIELDS[dataset]} AS vector
     """, marker=extraction_marker(document_id), model=get_settings().openai_embedding_model, dataset=dataset, ids=list(nodes))
@@ -350,13 +370,13 @@ def write_extracted(tx: ManagedTransaction, nodes: EntityNodes, edges: Edges, *,
 
     write_knowledge_graph(tx, nodes, edges, document_id)
     tx.run("""
-        MATCH (a {dataset:$dataset})-[r {dataset:$dataset}]->(b {dataset:$dataset})
-        WHERE type(r) IN $kinds AND ($owner IS NULL OR a.upload_document_id = $owner AND b.upload_document_id = $owner)
-          AND NOT [a.id, type(r), b.id] IN $links
+        MATCH (a:Entity {dataset:$dataset})-[r:RELATES_TO {dataset:$dataset}]->(b:Entity {dataset:$dataset})
+        WHERE ($owner IS NULL OR a.upload_document_id = $owner AND b.upload_document_id = $owner)
+          AND NOT [a.id, r.kind, b.id] IN $links
         DELETE r
-    """, dataset=dataset, owner=document_id, kinds=list(RELATION_TYPES), links=list(edges)).consume()
+    """, dataset=dataset, owner=document_id, links=list(edges)).consume()
     tx.run(f"""
-        MATCH (n:{BUSINESS_LABELS} {{dataset:$dataset}})
+        MATCH (n:Entity {{dataset:$dataset}})
         WHERE ($owner IS NULL OR n.upload_document_id = $owner) AND NOT n.id IN $ids
         DETACH DELETE n
     """, dataset=dataset, owner=document_id, ids=list(nodes)).consume()
@@ -387,7 +407,7 @@ def current_extraction_snapshot(document_id: str | None = None) -> str | None:
         return _snapshot(session, document_id)
 
 
-def read_community_graph(document_id: str | None = None) -> tuple[str, EntityNodes, Edges, dict[str, Source]]:
+def read_community_graph(document_id: str | None = None) -> tuple[str, EntityNodes, Edges, dict[str, ReportSource]]:
     dataset = extracted_dataset(document_id)
     with graph_driver() as driver, graph_session(driver, read=True) as session:
         snapshot = _snapshot(session, document_id)
@@ -396,9 +416,9 @@ def read_community_graph(document_id: str | None = None) -> tuple[str, EntityNod
         scope = {"owner": document_id, "dataset": dataset}
         nodes: EntityNodes = {}
         for row in session.run(f"""
-            MATCH (n:{BUSINESS_LABELS} {{dataset:$dataset}})
+            MATCH (n:Entity {{dataset:$dataset}})
             WHERE $owner IS NULL OR n.upload_document_id = $owner
-            RETURN n.id AS id, labels(n)[0] AS label, n.name AS name, n.description AS description,
+            RETURN n.id AS id, n.type AS label, n.name AS name, n.description AS description,
                    n.evidence_sources AS sources, n.quotes AS quotes, n.chunk_ids AS ids ORDER BY id
         """, **scope):
             evidence = stored_evidence(row)
@@ -407,14 +427,12 @@ def read_community_graph(document_id: str | None = None) -> tuple[str, EntityNod
             raise CommunityIndexUnavailable("The knowledge graph contains no business entities.")
         edges: Edges = {}
         for row in session.run(f"""
-            MATCH (a:{BUSINESS_LABELS} {{dataset:$dataset}})-[r {{dataset:$dataset}}]->(b:{BUSINESS_LABELS} {{dataset:$dataset}})
-            WHERE type(r) IN $kinds AND ($owner IS NULL OR a.upload_document_id = $owner AND b.upload_document_id = $owner)
-            RETURN a.id AS start, type(r) AS kind, b.id AS end, r.evidence_sources AS sources,
+            MATCH (a:Entity {{dataset:$dataset}})-[r:RELATES_TO {{dataset:$dataset}}]->(b:Entity {{dataset:$dataset}})
+            WHERE $owner IS NULL OR a.upload_document_id = $owner AND b.upload_document_id = $owner
+            RETURN a.id AS start, r.kind AS kind, b.id AS end, r.evidence_sources AS sources,
                    r.quotes AS quotes, r.chunk_ids AS ids ORDER BY start, kind, end
-        """, kinds=list(RELATION_TYPES), **scope):
+        """, **scope):
             start, kind, end = row["start"], row["kind"], row["end"]
-            if RELATION_TYPES[kind] != (nodes[start].label, nodes[end].label):
-                continue
             proofs = edges.setdefault((start, kind, end), [])
             for proof in stored_evidence(row):
                 if proof not in proofs:
@@ -445,7 +463,7 @@ def read_community_graph(document_id: str | None = None) -> tuple[str, EntityNod
                     verified.append(proof)
                     if proof.chunk_id not in sources:
                         sources[proof.chunk_id] = {"source": proof.source, "chunk": row["chunk"],
-                                                   "reference": row["reference"], "snippet": row["text"][:210]}
+                                                   "reference": row["reference"], "snippet": row["text"][:210], "text": row["text"]}
             group[:] = verified
         return snapshot, nodes, edges, sources
 
@@ -514,7 +532,7 @@ def publish_community_index(snapshot: str, config_key: str, communities: list["C
         linked = tx.run(f"""
             UNWIND $rows AS row MATCH (c:Community {{scope:$scope, id:row.id}})
             UNWIND row.members AS id
-            MATCH (n:{BUSINESS_LABELS} {{id:id, dataset:$dataset}})
+            MATCH (n:Entity {{id:id, dataset:$dataset}})
             WHERE $owner IS NULL OR n.upload_document_id = $owner
             CREATE (n)-[:MEMBER_OF]->(c)
             RETURN count(*) AS memberships
@@ -545,7 +563,8 @@ COMMUNITY_SCOPE_STATE = """
     MATCH (i:CommunityIndex)
     OPTIONAL MATCH (r:ExtractionRun {id:i.scope})
     WITH i, CASE WHEN i.scope = $seed THEN $seed_docs ELSE $upload_docs END AS dataset,
-         i.configuration = $config AND i.snapshot = r.snapshot
+         (i.configuration = $config OR (i.scope <> $seed AND i.configuration = $previous_upload_config))
+         AND i.snapshot = r.snapshot
          AND (i.scope <> $seed OR r.fingerprint = $fingerprint) AS current
     CALL (i, dataset, current) {
         MATCH (i)-[:HAS_COMMUNITY]->(c:Community)
@@ -563,7 +582,9 @@ COMMUNITY_SCOPE_STATE = """
 
 
 def community_scope_parameters(config_key: str) -> dict:
-    return {"config": config_key, "seed": EXTRACTED_SEED, "uploads": EXTRACTED_UPLOADS, "fingerprint": seed_fingerprint(),
+    from app.communities import community_config_key
+
+    return {"config": config_key, "previous_upload_config": community_config_key(False), "seed": EXTRACTED_SEED, "uploads": EXTRACTED_UPLOADS, "fingerprint": seed_fingerprint(),
             "seed_docs": SEED_DATASET, "upload_docs": UPLOAD_DATASET}
 
 
@@ -612,15 +633,15 @@ def community_index_status(config_key: str, *, document_id: str | None = None) -
             "levels": levels, "isolated": isolated, "reports": reports, "uploads_ready": uploads_ready}
 
 
-def read_community_reports(level: int = 0, *, seed_only: bool = False) -> list["CommunityReport"]:
+def read_community_reports(level: int | None = 0, *, seed_only: bool = False) -> list["CommunityReport"]:
     from app.communities import community_config_key
 
     with graph_driver() as driver, graph_session(driver, read=True) as session:
         rows = session.run(COMMUNITY_SCOPE_STATE + """
             WHERE ready AND ($seed_only = false OR i.scope = $seed)
             MATCH (i)-[:HAS_COMMUNITY]->(c:Community)
-            WHERE c.level <= $level
-              AND (c.level = $level OR NOT EXISTS { MATCH (c)<-[:SUBCOMMUNITY_OF]-(:Community) })
+            WHERE $level IS NULL OR (c.level <= $level
+              AND (c.level = $level OR NOT EXISTS { MATCH (c)<-[:SUBCOMMUNITY_OF]-(:Community) }))
             UNWIND c.chunk_ids AS id
             MATCH (d:Document {dataset:dataset})-[:CONTAINS]->(chunk:Chunk {dataset:dataset, id:id})
             WHERE i.scope = $seed OR i.scope = $uploads + ':' + d.document_id
@@ -628,11 +649,34 @@ def read_community_reports(level: int = 0, *, seed_only: bool = False) -> list["
                  d.source AS source, chunk.chunk AS ordinal, left(chunk.text, 210) AS snippet
             ORDER BY ref
             WITH i, c, collect({source:source, chunk:ordinal, reference:ref, snippet:snippet}) AS sources
-            RETURN i.scope AS scope, c.id AS id, c.title AS title, c.summary AS summary, sources, size(c.chunk_ids) AS expected
+            OPTIONAL MATCH (c)-[:SUBCOMMUNITY_OF]->(p:Community {scope:i.scope})
+            RETURN i.scope AS scope, c.id AS id, c.title AS title, c.summary AS summary, sources,
+                   size(c.chunk_ids) AS expected, p.id AS parent
             ORDER BY id
         """, community_scope_parameters(community_config_key()), seed_only=seed_only, level=level).data()
     stale = {row["scope"] for row in rows if len(row["sources"]) != row["expected"]}
     reports = [{key: row[key] for key in ("id", "title", "summary", "sources")} for row in rows if row["scope"] not in stale]
+    if level is None:
+        parents = {row["id"]: row["parent"] for row in rows}
+        for report in reports:
+            report["parent"] = parents[report["id"]]
     if not reports:
         raise CommunityIndexUnavailable("Build or refresh the community index before using Global Graph RAG.")
     return reports
+
+
+def read_seed_report_layout(config_key: str) -> tuple[str | None, list[dict]]:
+    with graph_driver() as driver, graph_session(driver, read=True) as session:
+        rows = session.run("""
+            MATCH (run:ExtractionRun {id:$scope})
+            MATCH (i:CommunityIndex {scope:$scope, configuration:$config})-[:HAS_COMMUNITY]->(c:Community)
+            WHERE i.snapshot = run.snapshot AND run.fingerprint = $fingerprint
+            OPTIONAL MATCH (c)-[:SUBCOMMUNITY_OF]->(p:Community {scope:$scope})
+            MATCH (n)-[:MEMBER_OF]->(c)
+            WHERE n.dataset = $scope
+            WITH i, c, p, n ORDER BY n.id
+            RETURN i.snapshot AS snapshot, c.id AS id, c.level AS level, c.title AS title, c.summary AS summary,
+                   c.chunk_ids AS chunks, c.isolated AS isolated, p.id AS parent, collect(n.id) AS members
+            ORDER BY level DESC, id
+        """, scope=EXTRACTED_SEED, config=config_key, fingerprint=seed_fingerprint()).data()
+    return (rows[0]["snapshot"], rows) if rows else (None, [])

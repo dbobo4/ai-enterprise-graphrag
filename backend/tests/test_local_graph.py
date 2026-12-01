@@ -9,6 +9,7 @@ from langchain_core.documents import Document
 
 from app import chat, extraction, graph_store, local_graph, main, rag
 from app.config import Settings
+from app.contracts import evaluation_evidence
 from app.graph_store import Evidence
 from app.local_graph import Candidate, LocalContext, build_context, select_proof
 
@@ -104,7 +105,7 @@ class LocalGraphTests(unittest.TestCase):
         }
         supplier = ("vendor", "SUPPLIES", "project")
         edges = {("project", "SUPPLIES", "vendor"): proof, supplier: proof}
-        self.assertEqual(local_graph.ranked_facts(nodes, edges), [supplier, "project", "vendor"])
+        self.assertEqual(local_graph.ranked_facts(nodes, edges), [("project", "SUPPLIES", "vendor"), supplier, "project", "vendor"])
 
     def test_compact_evidence_shares_paragraphs_and_keeps_each_distinct_proof(self):
         source = "plan.md"
@@ -120,7 +121,12 @@ class LocalGraphTests(unittest.TestCase):
         chunks = {("c", source): {"dataset": graph_store.SEED_DATASET, "text": text,
                                   "chunk": 3, "reference": "plan.md#graph-1300-130:3"}}
         stats = {"ranked_nodes": 0, "ranked_edges": 0}
-        context, sources, graph = build_context(nodes, edges, chunks, 3000, stats, compact=True)
+        evidence = {}
+        token = evaluation_evidence.set(evidence)
+        self.addCleanup(evaluation_evidence.reset, token)
+        context, sources, graph = build_context(nodes, edges, chunks, 3000, stats, compact=True, seed_only=True)
+        self.assertEqual(context.split("\n", 1)[1], "".join(evidence["context"]).lstrip("\n"))
+        self.assertEqual(evidence["ranked_sources"], [source])
         self.assertEqual(context.count(paragraph), 1)
         self.assertEqual(context.count(other), 1)
         self.assertNotIn("unrelated introduction", context)
@@ -163,7 +169,7 @@ class LocalGraphTests(unittest.TestCase):
     def test_upload_only_readiness_skips_seed_manifest_and_unused_indexes(self):
         session = Mock()
         state = Mock(single=Mock(return_value={"seed_nodes": False, "uploads": True}))
-        indexes = [{"name": name} for name, _, _ in graph_store.INDEXES[graph_store.EXTRACTED_UPLOADS]]
+        indexes = [{"name": graph_store.INDEXES[graph_store.EXTRACTED_UPLOADS]}]
         session.run.side_effect = [state, state, indexes]
         with patch.object(local_graph, "seed_fingerprint") as seed_fingerprint:
             self.assertEqual(local_graph.ready_datasets(session, "fixture", seed_only=True), [])
@@ -204,18 +210,17 @@ class LocalGraphIntegration(unittest.TestCase):
         # A second valid link kind between the same endpoint types exercises a topology
         # absent from the current seed ontology. It must not consume a neighbor slot.
         with (patch.object(graph_store, "get_settings", return_value=settings),
-              patch.dict(local_graph.RELATION_TYPES, {"MANAGES": ("Vendor", "Project")}),
               graph_store.graph_driver() as driver, graph_store.graph_session(driver) as session):
             with session.begin_transaction() as tx:
                 # All fixture writes roll back, even when another integration suite uses this database.
                 tx.run("""
-                    CREATE (v:Vendor {id:'control-v', name:'Anchor', upload_embedding:[1.0,0.0]}),
-                           (d:Department {id:'control-d', name:'Co-anchor', upload_embedding:[1.0,0.0]}),
-                           (d)-[:OWNS_CONTRACT]->(v)
+                    CREATE (v:Entity {type:'Vendor', id:'control-v', name:'Anchor', upload_embedding:[1.0,0.0]}),
+                           (d:Entity {type:'Department', id:'control-d', name:'Co-anchor', upload_embedding:[1.0,0.0]}),
+                           (d)-[:RELATES_TO {kind:'OWNS_CONTRACT', dataset:$scope}]->(v)
                     WITH v, d
                     UNWIND $projects AS project
-                    CREATE (p:Project {id:project.id, name:project.id, upload_embedding:project.vector}),
-                           (v)-[:SUPPLIES]->(p)
+                    CREATE (p:Entity {type:'Project', id:project.id, name:project.id, upload_embedding:project.vector}),
+                           (v)-[:RELATES_TO {kind:'SUPPLIES', dataset:$scope}]->(p)
                     SET v.dataset=$scope, v.upload_document_id='owner',
                         d.dataset=$scope, d.upload_document_id='owner',
                         p.dataset=$scope, p.upload_document_id=project.owner
@@ -233,8 +238,8 @@ class LocalGraphIntegration(unittest.TestCase):
                     {"id":"underflow", "vector":[1e-300, 0.], "owner":"owner"},
                 ], scope=scope).consume()
                 tx.run("""
-                    MATCH (v:Vendor {id:'control-v'}), (p:Project {id:'z-best'})
-                    CREATE (v)-[r:MANAGES]->(p)
+                    MATCH (v:Entity {type:'Vendor', id:'control-v'}), (p:Entity {type:'Project', id:'z-best'})
+                    CREATE (v)-[r:RELATES_TO {kind:'MANAGES', dataset:$scope}]->(p)
                     SET r.evidence_sources=['proof.md'], r.chunk_ids=['own'], r.quotes=['Second kind.']
                     WITH v
                     MATCH (v)-[link]-() SET link.dataset=$scope
@@ -320,7 +325,7 @@ class LocalGraphIntegration(unittest.TestCase):
             # to the chunk, while the citation names the owner in the entity's proof.
             with graph_store.graph_driver() as driver, graph_store.graph_session(driver) as session:
                 session.run("""
-                    MATCH (c:Chunk {id:'seed-fixture'}), (p:Project {name:'Orion', dataset:$extracted})
+                    MATCH (c:Chunk {id:'seed-fixture'}), (p:Entity {type:'Project', name:'Orion', dataset:$extracted})
                     CREATE (d:Document {id:'legacy-alias', source:'alias.md', dataset:$docs})-[:CONTAINS]->(c)
                     SET c.reference='fixture.md#graph-1300-130:0', p.evidence_sources=['alias.md']
                 """, docs=graph_store.SEED_DATASET, extracted=graph_store.EXTRACTED_SEED).consume()

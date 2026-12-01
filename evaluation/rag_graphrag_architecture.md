@@ -137,7 +137,7 @@ Synchronization compares the desired UUIDs with the indexed UUIDs in the same sc
 
 ### Extract entities and directed relationships
 
-A chunk is short enough for a focused extraction. The model receives its text and instructions to identify named entities, describe them briefly, and support each entity and relationship with an exact quote. In normal operation the structured reply follows the business schema.
+A chunk is short enough for a focused extraction. The model receives its text and instructions to identify named entities, describe them briefly, and support each entity and relationship with an exact quote. The default Schema mode limits the structured reply to the business vocabulary below. Free mode asks for concise types and verbs appropriate to the document. Both produce the same entity and directed relationship records.
 
 | Relationship | Direction |
 |---|---|
@@ -172,14 +172,25 @@ flowchart LR
 | Extraction mode | What the model receives | Role in the project |
 |---|---|---|
 | `schema` | One chunk and the allowed labels and directed relationships | Automatic graph construction and baseline measurement |
-| `free` | One chunk and the same structured record shape, with open type names | Comparison with schema-constrained extraction |
+| `free` | One chunk and the same structured record shape, with open type names | Opt-in graph construction and the open extraction control |
 | `gleaning` | One chunk, the schema and that chunk’s prior accepted extraction | Find additional supported claims for the benchmark |
+
+```mermaid
+flowchart LR
+    Chunk["Original graph chunk"] --> Schema["Schema extraction"]
+    Chunk --> Free["Free extraction"]
+    Schema --> Validate["Validate named entities, endpoints and exact quotes"]
+    Free --> Validate
+    Validate --> Merge["Merge matching identities and collect proofs"]
+    Merge --> Embed["Reuse or compute entity vectors"]
+    Embed --> Store[("Neo4j: Entity and RELATES_TO")]
+```
 
 Gleaning receives the previous extraction for the **same chunk**. It uses the original chunk as evidence and the earlier reply to see what has already been extracted.
 
 ### Validate the reply
 
-The reply must first parse into typed entities and relationships. Schema validation then checks labels and relationship types, nonblank names and descriptions, valid surviving endpoint indexes, compatible endpoint labels and literal quotes in the original chunk. An entity name must occur as a whole name in the normalized chunk text. When an entity is rejected, accepted entities are reindexed and relationships referring to rejected endpoints are discarded.
+The reply must first parse into typed entities and relationships. Both modes check named entities, valid surviving endpoint indexes and literal quotes in the original chunk. Schema also checks allowed entity and relationship types and their permitted endpoint types. An entity name must occur as a whole name in the normalized chunk text. When an entity is rejected, accepted entities are reindexed and relationships referring to rejected endpoints are discarded.
 
 For A, `WORKS_IN(0, 1)` with the sentence shown above passes. `LEADS(0, 1)` fails because Finance is a Department. An otherwise valid `WORKS_IN` with `Anna works in finance.` fails the literal quote check because the supplied excerpt capitalizes Finance.
 
@@ -195,9 +206,9 @@ The chunk replies yield seven entity occurrences and four relationships.
 | B | Finance, Orion | `0 OWNS_CONTRACT 1` |
 | C | Orion, Project Atlas, Peter | `0 SUPPLIES 1`, `2 LEADS 1` |
 
-The merge key is **label + normalized name** in the built-in scope. Name normalization handles Unicode, case, whitespace and trailing periods. A deterministic UUIDv5 with a seed or upload prefix gives each key a stable entity ID. Upload keys also include the document’s canonical source, so two uploads with the same entity name stay separate. Benchmarks can keep occurrences apart by adding the chunk UUID and entity position to the key.
+The merge key is **normalized type + normalized name** in the built-in scope. Name and type normalization handle Unicode, case, whitespace and trailing periods. Relationship names also normalize case and word separators. A deterministic UUIDv5 with a seed or upload prefix gives each key a stable entity ID. Upload keys also include the document’s canonical source, so two uploads with the same entity name stay separate. Benchmarks can keep occurrences apart by adding the chunk UUID and entity position to the key.
 
-The builder processes chunks in source and chunk order. It maps each local index to the corresponding entity ID, keeps the first display name, and accumulates distinct descriptions and exact proofs. For example, Finance can retain both `Owns the Orion contract` from B and `Anna’s department` from A, in that source order. A relationship uses the key `(start entity ID, kind, end entity ID)`, with a separate list of its own proofs. Repeating an edge can add a new source without creating a duplicate edge.
+The builder processes chunks in source and chunk order. It maps each local index to the corresponding entity ID, keeps the first display name, and accumulates distinct descriptions and exact proofs. For example, Finance can retain both `Owns the Orion contract` from B and `Anna’s department` from A, in that source order. A relationship uses the key `(start entity ID, kind, end entity ID)`, with a separate list of its own proofs. Repeating an edge can add a new source. If two returned endpoint slots resolve to the same entity, the builder drops that accidental self-link. The original chunk remains available.
 
 ```mermaid
 flowchart TB
@@ -221,7 +232,7 @@ flowchart TB
     class A1,F1,F2,O1,O2,T1,P1,A,F,O,T,P entity
 ```
 
-Deduplication is an identity decision governed by the key. Entity similarity comes into play later, when a question needs relevant starting points.
+Deduplication is an identity decision governed by the key. `Project Atlas` and `PROJECT ATLAS` can merge in the same type and scope. `Project Atlas Archive` has a different name. The same applies to ClearID and ClearID Audit. Open types such as `Document` and `Record` can be ambiguous, so the builder keeps them separate. Entity similarity comes into play later, when a question needs relevant starting points. See [Neo4j entity resolution](https://neo4j.com/docs/neo4j-graphrag-python/current/api.html) and the [measured comparison](baseline_answers.md).
 
 ### Embed the merged entities
 
@@ -237,9 +248,9 @@ flowchart LR
     class AnnaVec,FinanceVec vector
 ```
 
-The real vectors are 1,536-dimensional, like the chunk vectors. Each eligible Neo4j entity label has its own cosine vector index in each extraction scope. The model, entity ID, name and joined description must match before the stored vector is reused. A change only to the quote list can reuse the existing vector.
+The real vectors are 1,536-dimensional, like the chunk vectors. One cosine vector index on `Entity.seed_embedding` serves the seed scope. The upload scope has its own `Entity.upload_embedding` index. The model, entity ID, name and joined description must match before the stored vector is reused. A change only to the quote list can reuse the existing vector.
 
-*In the code* · `extract_chunk()` reads the cache or requests a structured response, then calls `validate_extraction()`. `build_graph()` derives stable entity IDs as it merges facts, and `publish()` reuses or creates embeddings before writing the graph. [Extraction and graph construction](../backend/app/extraction.py) · [Entity labels, relationship schema and vector reuse](../backend/app/graph_store.py)
+*In the code* · `extract_chunk()` reads the cache or requests a structured response, then calls `validate_extraction()`. `build_graph()` derives stable entity IDs as it merges facts, and `publish()` reuses or creates embeddings before writing the graph. [Extraction and graph construction](../backend/app/extraction.py) · [Entity properties and vector reuse](../backend/app/graph_store.py)
 
 ## Neo4j storage and synchronization
 
@@ -249,7 +260,7 @@ Neo4j holds a **document graph** and a **knowledge graph**. Real document edges 
 flowchart TB
     subgraph Facts["Knowledge graph"]
         direction LR
-        Finance["Finance · Department"] -->|OWNS_CONTRACT| Orion["Orion · Vendor"]
+        Finance["Entity · Finance · Department"] -->|RELATES_TO · OWNS_CONTRACT| Orion["Entity · Orion · Vendor"]
     end
     Facts -.- Proof["Edge properties<br/>source + quote + chunk UUID"]
     Proof -.-> Chunk
@@ -272,13 +283,15 @@ Each sample file has one chunk. The pair marked `i` and `i + 1` illustrates how 
 | `Document` node | Stable `id`, `source`, `document_id`, `dataset` and available file metadata |
 | `Chunk` node | Graph-passage UUID as `id`, zero-based `chunk`, `text`, `dataset`, profile-specific citation when needed and optional location metadata |
 | `CONTAINS` / `NEXT_CHUNK` | Directed edges from document to chunk or from a chunk to its successor within the same document, with `dataset` |
-| Business entity node | Concrete business label, `id`, `name`, joined `description`, `dataset`, `seed_embedding` or `upload_embedding`, and proofs. An uploaded entity also carries `upload_document_id`. |
-| Business relationship | Directed typed edge with `dataset` and its own proofs |
+| `Entity` node | Business `type`, `id`, `name`, joined `description`, `dataset`, `seed_embedding` or `upload_embedding`, and proofs. An uploaded entity also carries `upload_document_id`. |
+| `RELATES_TO` edge | Directed edge with business `kind`, `dataset` and its own proofs |
 | Proof properties | Three aligned arrays called `evidence_sources`, `quotes` and `chunk_ids`. Entries at the same position form one proof. |
 
-When a seed passage cited by the historical reviewed graph is retired, Neo4j preserves `(:HistoricalDocument)-[:CONTAINS]->(:HistoricalChunk)` so exercise 8 can still follow the original quote. Active retrieval reads the current `Document` and `Chunk` nodes. [Historical Cypher exercises](../backend/graph.cypher)
+Seed publication synchronizes the active `Document` and `Chunk` nodes with the current source passages. Previously archived nodes retain their historical labels and stay outside active retrieval. [Archived Cypher exercises](https://github.com/dbobo4/ai-enterprise-graphrag/blob/ea4197df315d202ef692d1af080343f97a52f61a/backend/graph.cypher)
 
-The document datasets `helioworks-seed-v1` and `uploads` supply evidence to `extracted-seed` and `extracted-uploads` respectively. Constraints keep node IDs unique within labels. Each document reaches Neo4j with its chunk records. The writer creates the ownership edges, orders the chunks by ordinal and writes `NEXT_CHUNK` from each predecessor to its successor. For business facts, the writer batches entities by label and relationships by kind. The schema supplies the endpoint labels for each directed relationship.
+The document datasets `helioworks-seed-v1` and `uploads` supply evidence to `extracted-seed` and `extracted-uploads` respectively. Constraints keep node IDs unique within labels. Each document reaches Neo4j with its chunk records. The writer creates the ownership edges, orders the chunks by ordinal and writes `NEXT_CHUNK` from each predecessor to its successor. The writer batches all business entities together and all business edges together. For example, `(:Entity {type: "Department"})-[:RELATES_TO {kind: "OWNS_CONTRACT"}]->(:Entity {type: "Vendor"})` stores Finance owning Orion's contract. A second kind between the same endpoints can carry its own proof. Only the optional extraction schema defines allowed type combinations.
+
+The one-time migration retains the same IDs, texts, embeddings, ownership properties and community memberships. It converts active business facts in a Neo4j transaction, then makes the two shared indexes available. A duplicate or inconsistent legacy relationship aborts the write. Archived datasets stay outside this conversion.
 
 **Caching and publishing serve different purposes.** The SQLite extraction cache keeps the parsed model reply, usage and timing. Its key identifies the model request by model, prompt, strict output schema, input and maximum output tokens. Gleaning includes the previous extraction in that input. Existing chunk-specific keys still work and take precedence for the original chunk if older independent requests produced different valid replies. A repeated request can reuse the reply and apply current validation. A per-key lock avoids duplicate concurrent extraction requests for that key.
 
@@ -358,26 +371,20 @@ Solid arrows are stored relationships. Dotted arrows show report citations backe
 
 ### Build source-backed reports from leaves to roots
 
-The report generator uses entity descriptions, directed relationships and literal quotes that resolve to the original chunks. This includes supported edges between communities. For example, the Finance–Orion relationship can appear in reports on either side of that link with the verified quote “Finance owns the contract with Orion.” from `contracts.md#0`. The model returns a title, summary and source references. The application checks that the references come from the evidence supplied to that call.
+The report context starts with verified entity and relationship evidence and the original source chunks behind it. The graph store reads each referenced chunk once and checks each quote against the correct document. The report builder admits an original passage at most once per source reference. The Finance–Orion contract can therefore have both a short typed fact and surrounding text explaining how contract responsibility is tracked.
 
-A community whose facts fit within the 2,400-token evidence budget uses those facts directly, even when it has children. An oversized parent uses its children's reports and relevant links between the child communities or out to neighboring communities. If the input remains oversized, the generator keeps a deterministic selection of evidence within budget and tracks the omissions. Each finer community therefore has a report available for level comparisons and dynamic selection.
+The generator uses a 2,400-token evidence budget and a 700-token output limit. A leaf prioritizes one original passage and its graph facts, then fits more passages when space allows. A parent uses child summaries, associated passages and cross-community facts. The model covers the distinct topics before adding secondary details and retains material quantities and conditions. Returned citations must come from the supplied inputs. The quote-only control retains the old context policy.
 
 ```mermaid
-flowchart TB
-    Graph["Business facts + verified quotes"] --> Budget{"Do the community facts fit?"}
-    Budget -->|Yes| Direct["Use original facts"]
-    Budget -->|No, with children| Rollup["Use child reports + links between children"]
-    Budget -->|No, leaf| Bound["Fit a deterministic evidence selection"]
-    Rollup --> Bound
-    Direct --> Generate["Generate title, summary and citations"]
-    Bound --> Generate
-    Generate --> Verify["Check cited references against allowed sources"]
-    Verify --> Store[("Publish complete index in Neo4j")]
-    classDef evidence fill:#fff1cf,stroke:#9c681d,color:#3c2913
-    classDef db fill:#eee8ff,stroke:#7955a7,color:#271b3b
-    class Graph,Verify evidence
-    class Store db
+flowchart LR
+    Facts["Members, edges and verified quotes"] --> Select["Pack unique passages and facts within budget"]
+    Text["Original chunks associated with proofs"] --> Select
+    Children["Child reports for rollup"] --> Select
+    Select --> Write["Generate title, summary and references"]
+    Write --> Verify["Check references and publish complete index"]
 ```
+
+This design also leaves a traceable boundary for Evaluation. A report can omit material that it received. Global Map only sees the report. The original-evidence judge reconstructs the exact admitted report inputs and checks them against the cached report. A source from the document or graph outside that input stays outside the judge's context. [Microsoft GraphRAG indexing dataflow](https://microsoft.github.io/graphrag/index/default_dataflow/)
 
 The report cache keys include the report input, model, prompt, schema and relevant settings. A second build can reuse the complete index when the graph snapshot and configuration still match. A changed graph makes the old reports stale. Publication verifies the snapshot again before replacing the selected scope in a transaction, so a failed model call or write cannot publish just part of the new index. The trigger is explicit for both the built-in corpus and extracted uploads.
 
@@ -461,13 +468,15 @@ Recognized structured-output failures in the plan receive one retry. The fact ex
 
 In the successful example, the final model receives the original question and the full text of A and B, plus any other chunks retrieved by the steps. It sees one copy per source and chunk position, in first-seen order. The intermediate values guide the searches. The source chunks support the answer **Orion**, with A linking Anna to Finance and B linking Finance to Orion.
 
+Multi-step Evaluation runs its async calls on the active worker loop. The standalone benchmark keeps one HTTP client on its portal loop for the whole run and closes it before the loop exits. A question outside that benchmark scope owns its client for the duration of the search and answer.
+
 *In the code* · `QueryPlan`, `GroundedFact`, `supported_value()`, `multi_step_documents()` and `multi_step_answer()`. [Multi-step retrieval](../backend/app/chat.py)
 
 ## Local Graph RAG retrieval
 
 ### Find the starting entities
 
-The main question gets a query embedding using the same model as the entity embeddings. Neo4j searches the cosine vector indexes for entities in available extraction datasets. A seed graph is ready when it has vectors, the marker matches the current seed fingerprint and embedding model, and all seed entity indexes are online. Chat can also search the upload graph when it has vectors and its indexes are online. Evaluation searches the seed graph only.
+The main question gets a query embedding using the same model as the entity embeddings. Neo4j searches the cosine vector indexes for entities in available extraction datasets. A seed graph is ready when it has vectors, the marker matches the current seed fingerprint and embedding model, and the seed entity index is online. Chat can also search the upload graph when it has vectors and its entity index is online. Evaluation searches the seed graph only.
 
 The default anchor count is **4**. For this example, set it to **1** so each hop is easy to follow. Each active index is asked for up to `k + 1` candidates. The query filters by dataset and merges the index results, ordering by descending score and then entity ID. It keeps at most `k + 1` globally and the application uses the first `k` as anchors. The extra result indicates whether `k` cut off another candidate. The scores below are illustrative values on Neo4j’s 0–1 vector-index scale. `vector.similarity.cosine` uses the corresponding similarity scale for neighbors. Identical vectors score 1, orthogonal vectors 0.5 and opposite vectors 0.
 
@@ -677,14 +686,36 @@ flowchart TB
 
 ## Global Graph RAG retrieval
 
-Global search starts from published, current reports. Its default view is level 0, which covers the graph at the coarsest granularity. The benchmark can request a finer level with the same branch coverage rule. Dynamic selection is a separate benchmark condition. A structured model sees the question, titles and summaries, and selects short request-local report identifiers. The selected reports use the same Map and Reduce operations.
+Global search starts from the published reports for the current graph snapshot. Production uses simple dynamic selection on the root cut. Static and hierarchical selection remain explicit controls. The selector decides which reports Map will see. Selectors share the same Map prompt, utility threshold, source checks and Reduce budget.
+
+Imagine Finance, HR and IT as the three roots, with seven reports below them. The HR children cover benefits, leave and recruitment. The selected cut may also contain a root whose branch has already ended.
+
+| Selector | What happens for “What benefits do employees get?” |
+|---|---|
+| Static | Takes every report in the configured cut. On a level-1 cut, it makes seven Map calls and filters their output by utility. The normal static control uses the root cut. |
+| Simple dynamic | Makes one selection call using the titles and summaries in the cut. Only its selected reports receive Map calls. On a level-1 cut it can select Benefits directly. |
+| Hierarchical dynamic | Selects among the roots first. It can select HR, assess its three children in the next call and send Benefits to Map. It can traverse several relevant branches. A selected parent stays available if its selected children omit any of its source references. |
+
+```mermaid
+flowchart LR
+    Q["Employee benefits question"] --> Flat["Static: Map every report in the cut"]
+    Q --> Pick["Simple dynamic: select from the cut"]
+    Q --> Roots["Hierarchical: select HR from roots"]
+    Roots --> HR["Select Benefits from HR children"]
+    Pick --> Map["Map selected reports"]
+    HR --> Map
+    Flat --> Reduce["Filter, fit and Reduce"]
+    Map --> Reduce
+```
+
+A selector can prune a branch whose summary omits a useful detail. Keeping selected parents with additional sources can preserve cross-child facts, with extra Map work. The comparative measurements include selection calls in total cost and distinguish preserved evidence from answer quality. [Selector measurements](baseline_answers.md) · [Microsoft GraphRAG dynamic selection](https://github.com/microsoft/graphrag/blob/main/packages/graphrag/graphrag/query/context_builder/dynamic_community_selection.py)
 
 For example, **How do department responsibilities connect to project delivery?** can be examined from a Finance–contract perspective and an Orion–Atlas delivery perspective. Each Map call receives the question and one report. Global chat runs up to six such calls at once. Each returns a partial answer, a utility score between 0 and 100, and references limited to that report's evidence. A score of zero means the report contributes no useful answer. The score represents the model's estimate of utility.
 
 ```mermaid
 flowchart TB
     Q["How do department responsibilities connect to project delivery?"]
-    Q --> Select["Select current reports at level 0"]
+    Q --> Select["Choose reports from the published index"]
     Select --> Finance["Map · Finance and the Orion contract"]
     Select --> Atlas["Map · Orion delivery and Atlas leadership"]
     Select --> Other["Map · Unrelated community"]
@@ -700,7 +731,7 @@ flowchart TB
 
 Reduce receives the highest-utility partial answers that fit the 3,200-token evidence budget. Its instructions ask it to combine overlapping facts, preserve meaningful disagreements and cite the sources it uses. The application accepts citations that it can trace to the supplied partial answers. Reviewing whether each cited passage actually supports the answer is a separate evaluation step. For this question, a possible answer links Finance's contract ownership to Orion's role as Atlas supplier, citing `contracts.md#0` and `projects.md#0`. When no partial answer supplies sufficient evidence, Global returns an insufficient-evidence answer.
 
-For a real counterexample, the October Atlas rollback rehearsal lasted 35 minutes. On the 1,300-character graph, the extracted meeting facts missed its duration. One community report did describe a **September incident lasting 42 minutes**. Its Map answer scored 90 on the rehearsal question and Reduce repeated the wrong number. The citation resolves to a real incident. A correct answer also requires the evidence to describe the event the question asks about. [Controlled measurements](baseline_answers.md#current-results)
+For a real counterexample, the October Atlas rollback rehearsal lasted 35 minutes. On the 1,300-character graph, the extracted meeting facts missed its duration. One community report did describe a **September incident lasting 42 minutes**. Its Map answer scored 90 on the rehearsal question and Reduce repeated the wrong number. The citation resolves to a real incident. A correct answer also requires the evidence to describe the event the question asks about. [Controlled measurements](baseline_answers.md#previous-12-question-results)
 
 The zero-score control uses the same Map output for both variants. The baseline admits scores above zero and the control admits scores from zero upward. The same ranking and token budget apply. A control whose input remains identical can reuse the baseline Reduce result. [Global Search background](https://microsoft.github.io/graphrag/query/global_search/)
 
@@ -795,17 +826,36 @@ The streamed `sources` event arrives before the answer, with source references a
 
 ### Evaluation runs the same retrieval on fixed questions
 
-The Evaluation UI loads 12 questions and invokes `POST /api/evaluate` for each selected mode. The questions cover local, multi-hop and global information needs. Each run uses the built-in dataset with vector `k = 4`, configured Local Graph settings or level-0 Global reports, as applicable. The backend checks readiness and compares the seed manifest before and after the run. Expected answers, required sources and the preset acceptable routes are used for evaluation after retrieval.
+The Evaluation UI loads the versioned **18-question Golden Set**, with six questions each for fact lookup, multi-hop retrieval and corpus-level synthesis. It invokes `POST /api/evaluate/stream` for each selected mode. One event marks each finished question, with an error flag for failed work, and the final event carries the results. Run all compares the three main modes, and the question tiles open details from existing results. Stop prevents new questions from starting after the backend receives the disconnect. In-flight model calls can finish. The CLI uses the same search and metric functions and checkpoints each answer with its actual context. The backend records a canonical content hash of the questions, the seed manifest and any graph or report snapshot involved. Search receives the question text. The reference answer, required sources, category and acceptable routes stay with Evaluation.
 
-Source coverage is the fraction of distinct expected documents that appear in the retrieved source list.
+**Source Recall** is the fraction of distinct expected documents that appear in the retrieved source list.
 
 $$
-\text{coverage}=\frac{\lvert\text{expected documents}\cap\text{retrieved documents}\rvert}{\lvert\text{expected documents}\rvert}
+\text{Source Recall}=\frac{\lvert\text{expected documents}\cap\text{retrieved documents}\rvert}{\lvert\text{expected documents}\rvert}
 $$
 
-If the expected documents are A and B and the response retrieved A and C, coverage is $1/2=50\%$. Retrieval coverage counts documents. Correctness still requires judging the answer. The report records response time, evidence status, operation counts and optional model token usage. A completed run with partial evidence is recorded separately from an execution error.
+If A and B are expected and retrieval finds A and C, recall is $1/2=50\%$. For an actual document ranking, repeated chunks from one file count once at their first rank. MRR and NDCG use at most four distinct documents, with binary relevance from the Golden Set. If the order is `C, A, B`, the reciprocal rank is $1/2$ and NDCG is $(1/\log_2 3+1/\log_2 4)/(1+1/\log_2 3)\approx 0.693$. Global ranks generated Map contributions and therefore has no document-level MRR or NDCG. An unlisted source may independently support an answer.
 
-The browser exports a Markdown comparison when the Standard, Local and Global runs share the same corpus identity and ordered questions, expected answers and source requirements. The Local and Global results must also agree on their knowledge graph snapshot. Compatible Multi-step and Auto runs can join the report. Part 4 benchmark conditions reuse production report generation and MapReduce for Leiden configurations, static and dynamic selection, and Louvain. Routing accuracy uses acceptable routes defined before the run. Response quality still requires checking the actual content and citations. [Evaluation questions](questions.json) · [Measurements](baseline_answers.md)
+```mermaid
+flowchart LR
+    Q["Golden Set question"] --> Search["Seed retrieval"]
+    Search --> Context["Actual generator context"]
+    Context --> Answer["Answer and citations"]
+    Search --> Rank["Retrieved documents and rank"]
+    Rank --> Recall["Source Recall · MRR · NDCG"]
+    Context --> Judge["DeepEval"]
+    Answer --> Judge
+    Reference["Reference answer"] --> Judge
+    Proof["Global original quotes<br/>for admitted Maps"] --> Judge
+    Recall --> Results["Evaluation · CLI checkpoint · Markdown"]
+    Judge --> Results
+```
+
+DeepEval judges the four selected vector chunks, the admitted Local facts and excerpts, or the exact Map blocks passed to Reduce. A Local fallback supplies the final Standard context. Contextual Recall checks whether it covers the reference. Contextual Precision checks the usefulness of the order, while Contextual Relevancy checks how much material addresses the question. Faithfulness checks the answer against the context. Answer Relevancy checks whether it addresses the question, and Answer Correctness uses a fixed rubric for factual support and completeness. For Global, a separate Source Faithfulness score compares the answer to verified original quotes and passages admitted to the cited report inputs. A Reduce answer can be faithful to its Map inputs and still repeat an unsupported claim.
+
+The browser shows the backend scores and reasons. A missing metric stays unavailable. The comparison uses the Golden Set, settings and relevant index identities. Application and judge costs come from separate usage records. The reranking control changes the order of the same 12 Qdrant candidates and keeps the final four-chunk budget. Historical Part 4 uses the first 12 rows of the archived Part 5 question set. The current six synthesis questions focus on cross-document themes and patterns. [Evaluation questions](questions.json) · [Archived Part 5 question set](questions.part5-v1.json) · [Measurements](baseline_answers.md)
+
+With valid Cloud settings, Langfuse runs an experiment over the same seed Evaluation callback. Per-question context carries the LangChain callback and the explicit spans for retrieval, graph expansion, reranking and judging. Cloud tracing is scoped to the known synthetic corpus. A checkpoint replay sends measured results under a replay label. The original execution has operation spans only when its live experiment captured them. [Langfuse setup](../README.md#langfuse-cloud-setup)
 
 *In the code* · `chat_stream()`, `stream_answer()`, `run_evaluation()`, `evaluate_corpus()`, `extraction_measurements()` and `context_measurements()`. [Backend routes](../backend/app/main.py) · [Evaluation](../backend/app/evaluation.py) · [Benchmark](../backend/app/benchmark.py)
 
@@ -823,6 +873,7 @@ The browser exports a Markdown comparison when the Standard, Local and Global ru
 | [`chat.py`](../backend/app/chat.py) | Choose the retrieval path, verify intermediate facts and stream answers | Structured routing, `multi_step_search()`, `multi_step_documents()`, `supported_value()`, `stream_answer()` |
 | [`config.py`](../backend/app/config.py) and [`contracts.py`](../backend/app/contracts.py) | Settings and shared data shapes | `Settings`, `Answer`, `ChatEvent`, `Source` and `Subgraph` |
 | [`main.py`](../backend/app/main.py) | HTTP validation and transport | `ingest_upload()`, `chat_stream()`, `evaluate()` |
-| [`evaluation.py`](../backend/app/evaluation.py) and [`benchmark.py`](../backend/app/benchmark.py) | Score fixed questions and run controlled comparisons | `run_evaluation()`, `extraction_measurements()`, `context_measurements()`, `write_report()` |
+| [`evaluation.py`](../backend/app/evaluation.py) and [`benchmark.py`](../backend/app/benchmark.py) | Score fixed questions and run controlled comparisons | `evaluate_question()`, `judge_question()`, `golden_measurements()` |
+| [`observability.py`](../backend/app/observability.py) | Optional seed-only Langfuse experiments | `run_experiment()`, `evaluation_span()`, `langchain_config()` |
 | [Chat](../frontend/app/page.tsx), [`chat-stream.ts`](../frontend/app/chat-stream.ts) and [`graph-evidence.tsx`](../frontend/app/graph-evidence.tsx) | Collect inputs, decode events and render evidence | Mode and upload controls, `readChatStream()`, `UsedGraph` |
 | [Evaluation page](../frontend/app/evaluate/page.tsx) and [`evaluation-report.ts`](../frontend/app/evaluation-report.ts) | Show results and export comparable runs | Evaluation controls and Markdown report generation |

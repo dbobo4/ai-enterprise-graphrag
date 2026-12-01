@@ -54,8 +54,8 @@ class ExtractionTests(unittest.TestCase):
 
     def test_guided_wire_schema_enumerates_types_and_free_schema_does_not(self):
         guided = extraction.GUIDED_SCHEMA["$defs"]
-        self.assertEqual(set(guided["GuidedEntity"]["properties"]["label"]["enum"]), graph_store.LABELS)
-        self.assertEqual(set(guided["GuidedRelationship"]["properties"]["kind"]["enum"]), set(graph_store.RELATION_TYPES))
+        self.assertEqual(set(guided["GuidedEntity"]["properties"]["label"]["enum"]), extraction.LABELS)
+        self.assertEqual(set(guided["GuidedRelationship"]["properties"]["kind"]["enum"]), set(extraction.RELATION_TYPES))
         free = extraction.FREE_SCHEMA["$defs"]
         self.assertNotIn("enum", free["Entity"]["properties"]["label"])
         self.assertNotIn("enum", free["Relationship"]["properties"]["kind"])
@@ -177,6 +177,24 @@ class ExtractionTests(unittest.TestCase):
                 self.assertEqual(cached.accepted, RAW)
                 self.assertEqual(cached.usage["total_tokens"], 12)
                 self.assertEqual(cached.tokens, 9)
+
+    def test_open_identity_normalization_drops_accidental_self_links_but_keeps_distinct_facts(self):
+        quote = "Facilities needs a working telephone in dispatch."
+        raw = Extraction(entities=[
+            Entity(label="Team", name="Facilities", description="Facilities team", quote=quote),
+            Entity(label="team", name="FACILITIES", description="Same team", quote=quote),
+            Entity(label="Device", name="working telephone", description="Office line", quote=quote),
+        ], relationships=[
+            Relationship(kind="needs", start=0, end=1, quote=quote),
+            Relationship(kind="needs", start=1, end=2, quote=quote),
+            Relationship(kind="uses", start=0, end=2, quote=quote),
+        ])
+        chunk = extraction.ChunkExtraction(source="example.md", chunk=0, chunk_id="proof", accepted=raw)
+        nodes, links = extraction.build_graph([chunk])
+        self.assertEqual(len(nodes), 2)
+        self.assertEqual({kind for _, kind, _ in links}, {"NEEDS", "USES"})
+        self.assertTrue(all(start != end for start, _, end in links))
+        self.assertTrue(all(proofs == [graph_store.Evidence("example.md", quote, "proof")] for proofs in links.values()))
 
     def test_legacy_cache_and_fresh_replies_produce_same_validated_extraction(self):
         doc = document(chunk_id="legacy")
@@ -357,7 +375,7 @@ class ExtractionIntegrationTests(unittest.TestCase):
                     by_dataset[record["dataset"]] = record["count"]
                 self.assertEqual(by_dataset, {graph_store.SEED_DATASET: 3, graph_store.UPLOAD_DATASET: 2,
                                               extraction.EXTRACTED_SEED: 2, extraction.EXTRACTED_UPLOADS: 2, None: 2})
-                proven = session.run("MATCH ()-[r:LEADS]->() RETURN r.dataset AS dataset, r.quotes AS quotes "
+                proven = session.run("MATCH ()-[r:RELATES_TO {kind:'LEADS'}]->() RETURN r.dataset AS dataset, r.quotes AS quotes "
                                      "ORDER BY dataset").data()
                 self.assertEqual(proven, [{"dataset": extraction.EXTRACTED_SEED, "quotes": [QUOTE]},
                                           {"dataset": extraction.EXTRACTED_UPLOADS, "quotes": [QUOTE]}])
@@ -372,7 +390,7 @@ class ExtractionIntegrationTests(unittest.TestCase):
                 ).data()
                 self.assertEqual([row["id"] for row in survivors], ["document:replacement.md", "foreign-kind", "foreign-scope",
                                                                   "manual", "replacement", "upload"])
-                remaining = session.run("MATCH ()-[r:LEADS]->() RETURN r.dataset AS dataset, r.quotes AS quotes").data()
+                remaining = session.run("MATCH ()-[r:RELATES_TO {kind:'LEADS'}]->() RETURN r.dataset AS dataset, r.quotes AS quotes").data()
                 self.assertEqual(remaining, [{"dataset": extraction.EXTRACTED_UPLOADS, "quotes": [QUOTE]}])
 
 

@@ -1,7 +1,8 @@
 // Offline formatter fixtures only. They are never saved as benchmark results.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canDownloadReport, comparisonModes, evaluationReport, routingSummary, supplementaryModes } from "../app/evaluation-report.ts";
+import { canDownloadReport, comparisonModes, evaluationReport, metricMean, metricScore, routingSummary, searchModes,
+  supplementaryModes } from "../app/evaluation-report.ts";
 
 function summarize(results) {
   let successful = 0, coverage = 0, seconds = 0, incomplete = 0;
@@ -92,7 +93,7 @@ test("Markdown preserves supplied answers, sources, all categories, timings and 
   assert.match(report, /0\.13 s/);
   assert.match(report, /5 model calls, 3 vector searches/);
   assert.match(report, /Four excerpts can cover at most four of the 6 required documents/);
-  assert.match(report, /not answer correctness/);
+  assert.match(report, /Source Recall measures the fraction of expected documents retrieved/);
   assert.doesNotMatch(report, /reviewed facts|\*\*Graph RAG\*\*|semantic accuracy|91\.7%|88\.9%/);
 });
 
@@ -185,5 +186,62 @@ test("Local Graph RAG exports its retrieved graph, context limits and measured t
   assert.match(report, /Standard RAG fallback after insufficient graph evidence/);
   assert.match(report, /Tamás Fekete → LEADS → Bridge/);
   run.corpus.fingerprint = "different";
+  assert.equal(canDownloadReport(runs), false);
+});
+
+test("Only compatible measured runs contribute scores, provenance and costs", () => {
+  const runs = fixtures([...comparisonModes, ...supplementaryModes]);
+  const usage = { input_tokens: 120, output_tokens: 12, total_tokens: 132 };
+  for (const run of Object.values(runs)) {
+    run.golden_set = { sha256: "golden-set-hash", questions: 2 };
+    run.settings = { judge_model: "judge", model: "answer" };
+  }
+  for (const mode of ["local-graph", "global-graph", "auto", "auto-cost", "pure-local"]) runs[mode].graph_snapshot = "graph-1";
+  for (const mode of ["global-graph", "auto", "auto-cost"]) runs[mode].community_snapshot = "reports-1";
+  runs["auto-cost"].routing_summary = {
+    correct: 1, incorrect: 0, unavailable: 0, accuracy: 1,
+    routes: { standard: 1 },
+  };
+  const result = runs["standard-rerank"].results[0];
+  result.metrics = { answer_correctness: { score: 0, reason: "A material fact was wrong." }, mrr: { score: null } };
+  result.retrieved_sources = ["fixture/source-0.md"];
+  result.sources = [];
+  result.cost_usd = 0.000123;
+  result.judge_calls = 2;
+  result.judge_cost_usd = 0.000234;
+  result.judge_seconds = 0.8;
+  result.judge_token_usage = usage;
+  result.rerank_seconds = 0.25;
+  result.rerank_load_seconds = 1.2;
+  const summary = runs["standard-rerank"].summary;
+  summary.metrics = { answer_correctness: { mean: 0, measured: 1 }, mrr: { mean: null, measured: 0 } };
+  summary.judge_cost_usd = result.judge_cost_usd;
+  summary.judge_calls = 2;
+  summary.judge_token_usage = usage;
+  const report = evaluationReport(runs);
+  assert.match(report, /Golden Set SHA-256 `golden-set-hash`/);
+  assert.match(report, /## Retrieval metrics.*## Generation metrics.*## Performance/s);
+  assert.match(report, /0\.0% \(1\/2\)/);
+  assert.match(report, /— \(0\/2\)/);
+  assert.match(report, /\$0\.000123/);
+  assert.match(report, /\$0\.000234/);
+  assert.match(report, /Retrieved documents: fixture\/source-0\.md\. Returned sources: none/);
+  assert.match(report, /A material fact was wrong/);
+  assert.match(report, /Reranking 0\.25 s · Initial model load 1\.20 s/);
+  assert.match(report, /Cost-aware Auto · 1 correct, 0 incorrect, 0 unavailable · Accuracy 100\.0% · Standard RAG 1/);
+  assert.deepEqual(metricMean(summary, "mrr"), { mean: null, measured: 0 });
+  assert.equal(metricScore(result, "answer_correctness").score, 0);
+  assert.equal(searchModes.includes("standard-rerank"), false);
+  runs["global-dynamic"].graph_snapshot = "graph-1";
+  runs["global-dynamic"].community_snapshot = "reports-1";
+  assert.match(evaluationReport(runs), /OFFLINE FORMAT FIXTURE: global-dynamic/);
+  runs["global-dynamic"].community_snapshot = "old";
+  assert.doesNotMatch(evaluationReport(runs), /OFFLINE FORMAT FIXTURE: global-dynamic/);
+  runs["auto-cost"].community_snapshot = "old";
+  assert.doesNotMatch(evaluationReport(runs), /OFFLINE FORMAT FIXTURE: auto-cost/);
+  runs["global-graph"].golden_set = { sha256: "new", questions: 2 };
+  assert.equal(canDownloadReport(runs), false);
+  runs["global-graph"].golden_set = runs.standard.golden_set;
+  runs["global-graph"].settings = { judge_model: "other-judge", model: "answer" };
   assert.equal(canDownloadReport(runs), false);
 });

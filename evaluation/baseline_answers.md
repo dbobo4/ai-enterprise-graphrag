@@ -1,6 +1,184 @@
 # HelioWorks retrieval and extraction results
 
-## Current results
+## Feedback 4 · Synthesis Golden Set
+
+Current Golden Set SHA-256 `218b5041f62c2d34388525b52f63625ec95b1aedb8bdcf0a73f29e5c811322f0`. Q01–Q08 and Q13–Q16 retain their definitions. The six synthesis questions cover recovery and reconciliation, delivery and technical acceptance, safe retries, governance across policies, archive handoff and evidence of onboarding completion. The earlier 18-question definitions remain available separately. [Current questions](questions.json) · [Archived questions](questions.part5-v1.json)
+
+The old system was measured on the new questions before migration. The matched seed has 34 documents, 170 vector passages and 74 graph chunks. The production graph snapshot is `64e1993a8844bfed2fb34a8edb8f08612752a69f52c3f70ae964eca9615ac7a2`. References and routing rules were fixed before measurement. Judge and generator were GPT-6 Luna. Exact-replay rows retain the originally measured configuration in the checkpoint.
+
+### Schema, Free and entity resolution
+
+| Mode | Entity occurrences | Relationship occurrences | Exact→normalized entities | Unique directed facts | Isolated | Components | Roots / singleton roots | Depth | Root modularity | Extraction input / output | Full-rate estimate |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Schema | 152 | 36 | 59→59 | 32 | 28/59 | 29 | 33/28 | 1 | 0.607 | 46,425 / 28,924 | $0.01910 |
+| Free | 1106 | 601 | 985→983 | 595 | 156/983 | 398 | 402/156 | 2 | 0.973 | 40,031 / 174,452 | $0.09123 |
+
+Schema reused all 74 archived successful outputs. Free completed the same 74 chunks at the 4,000-token cap after five truncated replies across the initial and retry attempts. Successful Free requests sum to 1,519 seconds of per-call work. Schema's archived requests sum to 287 seconds. The price column uses successful reported tokens and the recorded rates. Free's full spend including unrecorded unsuccessful attempts is unknown.
+
+The simple undirected density was .01870 for Schema and .00123 for guarded Free, with maximum degree 5 and 11 respectively. Free used 380 normalized entity types and 277 distinct relationship kinds in the guarded graph. Degree histograms are archived. A seed-42 equal sample of 18 accepted relationships per mode was checked against the original documents. Schema supported 18/18. Free supported 13/18 directly, four lost a conditional or future qualifier, and one assigned the action to the object rather than the actor. For example, staff should bring prepared bundles to the desk, and a technical check was scheduled before station three could join training. Free restored useful access, review and retention evidence while producing many generic keys such as `Document`, `Record` and `Business document`. Its largest connected component contained 144 entities versus Schema's 31. Absolute singleton roots grew from 28 to 156, although their share fell from 85% to 39%. The largest Schema community connected Procurement, Beacon and Bridge North through supplier and incident facts. The largest Free root covered 40 entities spanning access policy, deployment, alerts and finance controls, with several generic process nodes. Modularity measures partition structure within each graph.
+
+Normalized exact comparison preserves 152 entity and 36 relationship proof occurrences in Schema and 1,106/595 in Free. Six malformed Free edges had identical endpoints after resolution. The final builder discards those links, while the original extracted records and source quotes remain in the measurement archive. The added normalization merged two Free case variants, including `Team` vs `team`, and normalized case and separators in relationship names. Both the original and revised keys keep Atlas Archive separate from Atlas, Bridge North from Bridge, ClearID Audit from ClearID, and Nóra Váradi from Nóra Varga. Labels such as `Record` and `Document` remain ambiguous. Fuzzy and embedding similarity can nominate related labels or near names, while identity needs stronger evidence. The application uses deterministic resolution and preserves distinct directions, kinds and source quotes. [Neo4j resolver options](https://neo4j.com/docs/neo4j-graphrag-python/current/api.html)
+
+Schema remains the default. With the same first expanded report policy, the original 601-edge Free Global control had higher Correctness (.606 vs .344) and higher query cost ($.135957 vs $.011478), along with weaker sampled relation support. The final facts-first Schema reports reached .628 using the simple selector. Free remains opt-in. The original control generated 448 reports in 453 calls with 275,486 input and 75,058 output tokens in 235 s. The guarded graph has 446 reports at three levels. A replay with the same report policy generated only 12 reports and reused 434 cache entries. The guarded Free Global recheck retained correctness 1.0 and .8 on Q02 and Q16. Q18 rose from .5 to .6. These three live probes cover the access case and questions affected by Bridge North content, with generation variation included. Schema has 36 reports at two levels, generated in 36 calls with 32,838 input and 7,573 output tokens in 28 s. Full-rate generation estimates were $0.06508 for Free and $0.00707 for Schema. Production reused all 36 verified report cache records.
+
+The matched 18-question extraction comparison used the same Golden Set, generator, judge and code identity. Local used Standard fallback and is independent of reports. Both Global runs used simple dynamic selection and the first passage-enriched report policy. The Free control used the original 601-edge graph. The later 595-edge graph was checked on Q02, Q16 and Q18.
+
+| Graph and search | Correctness | Source Recall | Full judge grades / 18 | Partial evidence / abstentions | App LLM calls | Input / output | App estimate |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Schema Local + fallback | .694 | .731 | 6 | 7 / 0 | 25 | 42,906 / 2,613 | $0.005008 |
+| Free Local + fallback | .700 | .694 | 6 | 9 / 0 | 19 | 50,710 / 2,794 | $0.007743 |
+| Schema Global dynamic | .344 | .380 | 1 | 5 / 9 | 64 | 120,699 / 7,756 | $0.011478 |
+| Free Global dynamic | .606 | .593 | 4 | 6 / 4 | 198 | 1,008,182 / 23,245 | $0.135957 |
+
+All four runs scored Correctness for all 18 questions. Partial evidence counts use retrieval status. Full grades count answers with judge score 1.0. The matched Schema report build used 31,102 input and 7,560 output tokens (full-rate estimate $0.006890). The original Free build cost $0.065078 at full rates. The guarded Free update used 12,927 input and 2,912 output tokens for its 12 new calls (full-rate estimate $0.002749). Production's later facts-first Schema report policy is a separate control.
+
+### Source passages and Global selectors
+
+In the quote-only Schema index, Q02's source policy was cited but its two limits were missing. The first expanded input included the exact 30-day and 5-day limits. The report still focused on vendor monitoring. Prioritizing the graph facts before the original passages recovered both limits and cited the policy within the same 2,400-token input and 700-token generation limits. On Q02, the old Global abstained and all three final variants answered both numbers. The final reports retain supplier annual and quarterly review and the 24-month and 12-month retention periods. On the archived numeric Q12, all final variants cite all three reference documents. Static and simple dynamic scored .800. The same selected retention report contained the 12-month value in all three trials. All positive Map parts fitted. The value was missing from the static and simple Map parts that reached Reduce. The hierarchical Map retained it and the answer scored 1.000. This single result includes Map generation variation. The final synthesis Q12 asks a separate lifecycle question.
+
+All 36 old report titles, IDs and summaries matched the archived quote-only build. That build used 15,218 input and 3,381 output tokens ($0.00321 at full rates). The final build used 32,838 and 7,573 ($0.00707), an increase of $0.00386 for this seed index. The earlier build was sequential. The newer build batches independent reports within each level, so the two wall times also reflect different concurrency.
+
+We compared correctness, reference coverage and critical fact loss before using latency and token cost to select the default. All rows below used the same final Schema graph and reports. The selector and judge each ran live.
+
+| Selector | Source Recall | Correctness | Synthesis correctness | Original Faithfulness | Full / abstained | Selector / Map / Reduce calls | Input / output | Usage-based estimate | Uncached baseline | Mean s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Static | 0.759 | 0.528 | 0.583 | 0.926 | 2/2 | 0 / 594 / 16 | 229,335 / 20,035 | $0.033014 | $0.032951 | 22.59 |
+| Simple dynamic | 0.602 | 0.628 | 0.500 | 0.949 | 4/2 | 18 / 32 / 17 | 112,714 / 7,065 | $0.015328 | $0.014804 | 14.77 |
+| Hierarchical dynamic | 0.537 | 0.628 | 0.567 | 0.953 | 4/3 | 22 / 43 / 15 | 122,562 / 7,536 | $0.009793 | $0.016024 | 16.58 |
+
+The simple selector retains more references than hierarchy at tied overall correctness and needs fewer calls, tokens and seconds. Hierarchy helps a subset of synthesis questions and produces the complete numeric Q12 answer. Static retains more reference documents while its judge rated fewer answers fully correct. The simple selector replaced static in production. The app estimates include Selector, Map and Reduce. All calls used GPT-6 Luna. Its per-million rates were $0.10 for ordinary input, $0.01 for a cache read, $0.125 for a cache write and $0.50 for output. Simple dynamic recorded 14,894 read tokens and 74,588 write tokens. The read discount was $0.00134046 and the write premium was $0.00186470. Its net $0.00052424 premium explains the cost above the uncached baseline. Hierarchical dynamic recorded 74,588 read and 19,280 write tokens. Its net cache discount was $0.00623092. DeepEval was separate at $0.040348 for simple dynamic and $0.037816 for hierarchical. Static had incomplete judge usage. [OpenAI pricing](https://developers.openai.com/api/docs/models/gpt-6-luna)
+
+The full selector checkpoints aggregate usage per question and model. They keep separate phase call counts. For an independent check, the existing live Cloud traces give phase estimates (Selector / Map / Reduce / DeepEval): Q02 $0.00005704 / $0.00009990 / $0.00006230 / $0.00146340 and synthesis Q12 $0.00006155 / $0.00048790 / $0.00022220 / $0.00383060. Those probes have separate requests and cache behavior. See the checkpoints for selector candidate counts and per-question exclusions.
+
+### Final comparison and controls
+
+| Mode | Source Recall | Context Recall | Context Precision | Context Relevancy | MRR@4 | NDCG@4 |
+|---|---|---|---|---|---|---|
+| Standard | 0.528 | 0.407 | 0.610 | 0.197 | 0.574 | 0.499 |
+| Local + fallback | 0.731 | 0.570 | 0.487 | 0.167 | 0.528 | 0.451 |
+| Global | 0.602 | 0.394 | 0.941 | 0.988 | — | — |
+| Pure Local | 0.676 | 0.501 | 0.365 | 0.095 | 0.426 | 0.353 |
+| Standard + reranking | 0.667 | 0.613 | 0.716 | 0.297 | 0.741 | 0.652 |
+
+| Mode | Faithfulness | Answer Relevancy | Correctness | Original Faithfulness | Full / 18 |
+|---|---|---|---|---|---|
+| Standard | 0.980 | 0.951 | 0.617 | — | 6 |
+| Local + fallback | 1.000 | 0.991 | 0.694 | — | 6 |
+| Global | 0.990 | 0.962 | 0.628 | 0.949 | 4 |
+| Pure Local | 0.972 | 0.986 | 0.522 | — | 3 |
+| Standard + reranking | 0.967 | 0.984 | 0.672 | — | 3 |
+
+| Mode | Mean s | App calls | Input / output | App estimate USD | Judge calls | Judge estimate USD |
+|---|---|---|---|---|---|---|
+| Standard | 5.31 | 18 | 8,656 / 2,793 | 0.002280 | 305 | — |
+| Local + fallback | 8.13 | 25 | 42,906 / 2,613 | 0.005008 | 737 | — |
+| Global | 14.77 | 67 | 112,714 / 7,065 | 0.015328 | 319 | 0.040348 |
+| Pure Local | 3.76 | 18 | 39,496 / 2,243 | 0.003819 | 951 | — |
+| Standard + reranking | 3.76 | 18 | 8,295 / 2,807 | 0.002251 | 306 | 0.042371 |
+
+| Mode | Fact lookup | Multi-hop | Synthesis |
+|---|---|---|---|
+| Standard | 0.833 / 0.833 / 0.800 | 0.611 / 0.389 / 0.583 | 0.139 / 0.000 / 0.467 |
+| Local + fallback | 0.833 / 0.833 / 0.833 | 0.750 / 0.694 / 0.733 | 0.611 / 0.183 / 0.517 |
+| Global | 0.833 / 0.800 / 0.800 | 0.556 / 0.250 / 0.583 | 0.417 / 0.200 / 0.500 |
+| Pure Local | 0.500 / 0.500 / 0.333 | 0.861 / 0.861 / 0.733 | 0.667 / 0.142 / 0.500 |
+| Standard + reranking | 0.833 / 0.833 / 0.733 | 0.750 / 0.722 / 0.717 | 0.417 / 0.283 / 0.567 |
+
+Category cells show Source Recall / Contextual Recall / Answer Correctness. Scores average available observations. A missing score stays unavailable, and a partial usage record leaves total judge cost unknown. Standard reuses the matched new-question answers from the pre-migration run because the vector pipeline, model and corpus remained identical. The Local rows were measured on the unified Schema graph. Non-fallback Pure Local comparisons reuse identical answers and contexts. Reranking reused the Standard candidate lists and ran a fresh generator and judge after changing the order. The final reranking inference totaled 6.61 seconds for 18 pairs of retrieval conditions, with a separate 0.60-second model load. Mean correctness rose and the number of full grades fell from 6 to 3. Reranking stays optional. The historical AI-assisted review remains attached to the archived set.
+
+The pre-migration search on the same questions measured Correctness .617 Standard, .661 Local and .378 Global. Expanded original context and the new selector help different stages. The first expanded-report static run scored .361 and retained no useful answer to Q02. The final facts-first static run scored .528. Simple dynamic reached .628 on that same final report set. Overall synthesis remains difficult. Some relevant sources are lost during selection or their details are lost during Reduce. The Golden Set and judge sample a small synthetic task.
+
+### Routing and reproduction
+
+The live Auto router chose 5 Standard, 12 Local and 1 Global routes, with 15/18 matches. Its derived answers scored .672 and cost `$0.005965` over 44,509 reported tokens. Cost-aware Auto chose 9 Standard, 6 Local and 3 Global routes, with 14/18 matches, .678 correctness and `$0.007261` over 48,963 tokens. The default router stays in place. Cost-aware is faster in this reconstruction, with a higher estimated cost and one fewer matched route. Only the routing calls are fresh in this comparison. The earlier rubric treated several enumerations as exclusively Global. The new rubric permits suitable alternate modes and binds each decision to the exact question wording.
+
+The Multi-step checkpoint in `multi-step-recovered/` completed and judged 18/18 on the synthesis Golden Set with the recorded pipeline fingerprint `da38e515…`. Six scores of 1, two partial scores (.6 and .9), and ten evidence-based abstentions with score 0 give 7.5 / 18 = .417. The run used 62 application calls and an estimated $0.004518. The earlier interrupted `paired-controls/` checkpoint is separate and contains technical failures. The CLI now closes its owned HTTP client before the portal loop exits. The three recorded Golden Set comparisons were replayed in Langfuse and all 54 items were confirmed by readback. Eight separate live traces confirmed retrieval, graph expansion, routing, fallback, reranking, Global selection and Map–Reduce, and DeepEval.
+
+The raw comparison artifacts are under `evaluation/results/feedback4/`, with `baseline/`, `final/`, `final-controls/`, `numeric-regression/`, `free/` and `semantic-review.json`. The named scopes identify actual calls, replay and source reviews separately. [Benchmark](../backend/app/benchmark.py) · [Architecture](rag_graphrag_architecture.md)
+
+## Part 5 · 18-question Golden Set
+
+The canonical Golden Set SHA-256 is `6e8c9cafb935de3a37cd364dfac7a7f7aeec55fd9f13f9230454c62b6ffe2591`. Q01–Q12 retain their original definitions. Q13–Q18 add two reference-checked items per category. All runs used the 34-document seed, 170 vector passages, the 1300/130 knowledge graph and its 33 root reports. The checkpoint records the exact corpus and graph fingerprints, report cut, prompts/settings fingerprint and the DeepEval 4.3.6 configuration. Both the generator and judge used `gpt-6-luna`. [Questions and references](questions.part5-v1.json)
+
+### Retrieval
+
+| Mode | Source Recall | Contextual Recall | Contextual Precision | Contextual Relevancy | MRR@4 | NDCG@4 |
+|---|---:|---:|---:|---:|---:|---:|
+| Standard | .639 | .509 | .586 | .231 | .713 | .634 |
+| Local + fallback | .778 | .676 | .452 | .168 | .542 | .493 |
+| Global | .500 | .436 | .769 | .963 | — | — |
+| Standard + reranking | .704 | .669 | .804 | .238 | .917 | .764 |
+
+### Generation
+
+| Mode | Faithfulness | Answer Relevancy | Answer Correctness | Original Source Faithfulness | Full by judge / 18 |
+|---|---:|---:|---:|---:|---:|
+| Standard | .986 | .958 | .594 | — | 6 |
+| Local + fallback | .980 | .989 | .728 | — | 6 |
+| Global | .981 | .972 | .433 | .993 | 1 |
+| Standard + reranking | .986 | .973 | .683 | — | 4 |
+
+Global had usable Reduce context for 13/18 questions. Its three contextual metrics and two faithfulness scores average those 13 observations. Answer Relevancy and Correctness include all 18 answers. No document-ranking metric applies to Global's Map ranking. Source Recall uses distinct retrieved reference documents even where the final answer cites fewer sources. A full grade here means 1.00 from the fixed G-Eval rubric. It differs from the content grading used in Part 4.
+
+| Mode | Fact lookup | Multi-hop | Portfolio |
+|---|---|---|---|
+| Standard | .833 / .833 / .800 | .611 / .389 / .533 | .472 / .306 / .450 |
+| Local + fallback | .833 / .833 / .817 | .750 / .694 / .800 | .750 / .500 / .567 |
+| Global | .333 / .333 / .283 | .694 / .361 / .683 | .472 / .625 / .333 |
+| Standard + reranking | .833 / .833 / .800 | .750 / .833 / .717 | .528 / .339 / .533 |
+
+Each cell gives **Source Recall / Contextual Recall / Answer Correctness**. Local with fallback had the highest average correctness in all three categories. For facts the advantage over Standard was .017. Four fact questions used vector fallback. Local's multi-hop advantage aligned with stronger retrieval. Global had Reduce context for four of six portfolio questions. Those four contexts had higher mean Contextual Recall than Local's six, while Global's mean correctness over all six questions was lower. Both Global and Local faithfulness averages were near one. Global correctness was .433 overall. Q04 faithfully paraphrased the wrong event duration, so checking entailment against a cited passage could not detect the wrong event by itself.
+
+The pure Local control reused the 12 exact non-fallback answers and freshly reran only Q02, Q04, Q13, Q14, Q15 and Q17. Pure Local scored .704 Source Recall and .506 Correctness, with four full answers. Local with fallback scored .778 and .728, with six full answers. Application cost rose from $0.004453 to $0.006663. Q14's pure-Local Contextual Precision exceeded the judge output limit twice, leaving that score unavailable. Its other metrics were scored. The pure-Local judge's complete cost is unknown because the provider did not return usage for the truncated calls.
+
+### Cost and reranking
+
+| Mode | Mean response s | App calls | App input / output | Embedding calls / tokens | App estimate | Judge calls | Judge input / output | Judge estimate |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Standard | 11.41 | 18 | 8,801 / 2,496 | 18 / 863 | $0.002145 | 306 | 196,712 / 42,306 | $0.041146 |
+| Local + fallback | 8.04 | 24 | 42,718 / 2,751 | 24 / 1,216 | $0.006663 | 744 | 584,954 / 109,778 | $0.118345 |
+| Global | 9.50 | 607 | 163,451 / 15,586 | 0 / 0 | $0.024138 | 278 | 151,260 / 25,068 | $0.027975 |
+| Standard + reranking | 11.96 | 18 | 8,510 / 2,966 | 18 / 863, shared | $0.002351 | 306 | 196,380 / 42,083 | $0.041033 |
+
+The app and judge estimates use OpenAI's short-context Standard prices checked on 2026-12-01, in USD per million tokens. Luna input $0.10, cache read $0.01, cache write $0.125 and output $0.50. Embeddings $0.02. Estimates use the provider's recorded usage. Local cache hits make no new API call. Provider cache tokens are charged at the appropriate rate. Concurrent request times include provider and database latency. Local ran 132 vector index searches and 108 graph queries. Global used 594 Maps plus 13 Reduces and 18 report queries. [Chat tariff](https://developers.openai.com/api/docs/models/gpt-6-luna) · [Embedding tariff](https://developers.openai.com/api/docs/models/text-embedding-3-small)
+
+The existing graph and community index were reused. The earlier index build used one embedding batch of 1,868 tokens for changed entities and 36 report calls with 15,218/3,381 tokens. At the stated full input/output rates this is about $0.00325, excluding original extraction and the initial vector index. This one-time cost is separate from the current evaluations.
+
+Reranking reused exactly 216 Standard candidates and changed the final four-chunk order on all 18 questions. The cold process loaded cached weights in 1.05 s and used 18.99 s of CPU inference across 18 questions. Including the shared retrieval time made mean rerank and baseline latency comparable. The model assets occupy about 136 MB, with roughly 517 MB additional process RSS in a Windows probe. Average correctness improved chiefly on multi-hop questions (.533 → .717). Full marks dropped from six to four even as average correctness rose. This supports an optional control for harder questions. It leaves the production Standard policy unchanged.
+
+### Cost-aware routing
+
+Both prompts made 18 new decisions before comparing them with the preset accepted routes. They received the question text. For quality, latency and full-path cost, each decision was joined to the exact saved answer of its selected search mode. These path totals are derived. The only fresh calls in this comparison were the routers.
+
+| Router | Standard / Local / Global | Accepted choices | Correctness | Full / 18 | Derived mean s | Derived input / output | Derived app estimate |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Current Auto | 6 / 11 / 1 | 10/18 | .694 | 5 | 9.70 | 41,847 / 3,811 | $0.006747 |
+| Cost-aware control | 9 / 4 / 5 | 13/18 | .628 | 6 | 11.28 | 66,980 / 7,084 | $0.010486 |
+
+The control more often followed the preset routes, yet it called Global more often and cost an estimated 55% more. On Q10, choosing Global instead of Local increased correctness from .60 to .80 at about $0.00148 additional estimated cost. On Q12 and Q18, the more expensive route abstained. On Q05, replacing Local with Standard cut the grade from 1.00 to .40. The production Auto policy remains the original one. Separate live API probes verified routing and search end to end on Q01 for Auto and Q05 for the cost-aware control. Both selected Local. [Golden Set](questions.json)
+
+### AI-assisted reference review
+
+The ten-answer sample used document evidence and the actual prompt context to grade five complete, two partial, two abstaining and one materially incorrect answer. The score was fixed before reading each judge record. The reference anchors were 0 for no useful correct facts, .25 for mostly wrong, .50 for partial, .75 for substantially complete with an important omission and 1 for complete and supported. This was an AI-assisted review. A human review has yet to run.
+
+| Mode and ID | Reference | Judge | Main finding |
+|---|---:|---:|---|
+| Standard Q01 | 1 | 1 | Name and target date supported |
+| Standard Q14 | 1 | 1 | Fourth working day supported |
+| Local fallback Q04 | .75 | .90 | Correct 35 minutes and events, missed reconciliation exclusion |
+| Local Q05 | 1 | 1 | Full ClearID → Bridge → lead → department chain |
+| Local Q12 | 1 | 1 | All policy periods and triggers present |
+| Local fallback Q15 | 0 | .70 | Abstained without any requested fact |
+| Global Q02 | 0 | 0 | Abstained with no usable Map evidence |
+| Global Q04 | 0 | .20 | Cited September's 42-minute outage for the October rehearsal |
+| Global Q06 | 1 | .90 | Correct chain, judge demanded additional specificity |
+| Global Q11 | .50 | .60 | Three correctly scoped incident causes, three incomplete or missing |
+
+Mean absolute difference was **.125** with **9/10** agreement on the strict full/not-full decision. Q15 was the widest discrepancy. The judge rewarded safe abstention despite the reference rubric requiring useful facts. Both faithfulness scores for Global Q04 were 1.00 because the cited event really lasted 42 minutes. A valid citation still has to support the event and question under review. A small synthetic corpus cannot establish general ranking or routing accuracy. The bilingual setup, the model's handling of legal names and its preference for safe wording may influence the judge.
+
+Reproduce the full comparison with `docker compose exec -T backend python -m app.benchmark golden --output /app/evaluation/results/part5-golden`. Checkpoints store actual generator contexts and rubric reasons under the ignored `evaluation/results/part5-golden/` directory. Only identical saved inputs can resume. Langfuse Cloud visibility remains pending project keys. [Setup and controls](../README.md#part-5--evaluation--observability)
+
+## Previous 12-question results
 
 HelioWorks contains 34 synthetic business documents and 12 fixed Hungarian questions. Q01–Q04 ask about individual facts, Q05–Q08 connect entities across sources and Q09–Q12 ask about the portfolio. Each group has four questions. The comparative evaluations exclude uploads. **Full** requires every material reference fact and support for the answer. **Source coverage** is the mean fraction of expected documents returned per question. Q08, for example, has a supported employment answer in an alternative email and can earn full content credit at 50% source coverage. [Questions, references and expected sources](questions.json) · [Retrieval algorithms](rag_graphrag_architecture.md)
 
@@ -166,7 +344,7 @@ The resolution-1.5 partition scored .543184 under its own objective. Lowering th
 
 Local reported 3,103 cached input tokens, lowering its estimate to $0.000212 at the observed discounted rate. **Ten seed-like new documents** at the original 650-character split would yield roughly 50 chunks, 3,374 chunk-embedding tokens, 50 extraction calls and 27,101/9,900 extraction tokens. Depending on reuse, the entity scenarios were 0, approximately 18 (652 tokens), or approximately 45 (744 tokens). Report scenarios ranged from zero unchanged inputs to 37 changed existing reports, or about 48 if the graph grew proportionally. The combined $0.0077–$0.0116 is a projection for those scenarios. Each upload has its own graph scope.
 
-**C · Static and dynamic selection.** On all 12 questions the dynamic selector chose 24 reports across queries versus 408 for static level 0. Including selector calls, projected logical calls fell from 418 to 46, tokens from 105,494/10,651 to 33,435/3,219 and full-rate cost from $0.01587 to $0.00495. Coverage fell from 69.4% to 66.7% while full answers rose from 3/12 to 5/12. The selector removed distractors on Q01 and Q03 but lost two incident causes on Q11. The actual extra work was 12 selectors and six Reduces with saved Maps. The 5.31 s mean wall time includes replay. The static level-0 run remains the production reference.
+**C · Static and dynamic selection.** On all 12 questions the dynamic selector chose 24 reports across queries versus 408 for static level 0. Including selector calls, projected logical calls fell from 418 to 46, tokens from 105,494/10,651 to 33,435/3,219 and full-rate cost from $0.01587 to $0.00495. Coverage fell from 69.4% to 66.7% while full answers rose from 3/12 to 5/12. The selector removed distractors on Q01 and Q03 but lost two incident causes on Q11. The actual extra work was 12 selectors and six Reduces with saved Maps. The 5.31 s mean wall time includes replay. The static level-0 run was the production reference for this historical experiment.
 
 ## Reproduction and limits
 

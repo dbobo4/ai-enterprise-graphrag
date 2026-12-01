@@ -1,37 +1,76 @@
 import type { GraphEvidence, Retrieval, RoutedMode, SearchDetails, SearchMode, Source, Subgraph, TokenUsage } from "./chat-stream";
 
-export const evaluationNames: Record<SearchMode, string> = {
-  standard: "Standard RAG", "multi-step": "Multi-step RAG", "local-graph": "Local Graph RAG",
-  "global-graph": "Global Graph RAG", auto: "Auto",
-};
-export const searchModes = Object.keys(evaluationNames) as SearchMode[];
+export const searchModes: SearchMode[] = ["standard", "multi-step", "local-graph", "global-graph", "auto"];
 export const comparisonModes = ["standard", "local-graph", "global-graph"] as const;
-export const supplementaryModes = ["multi-step", "auto"] as const;
-export type Question = { id: string; type: string; question: string; expected_answer: string; required_sources: string[] };
-type Calls = { llm: number; vector_searches: number; graph_queries: number };
-type Result = Question & GraphEvidence & SearchDetails & {
-  answer: string | null; sources: Source[]; source_coverage: number | null; response_time_seconds: number;
-  error: string | null; status: string; note: string | null; calls: Calls | null; token_usage?: TokenUsage;
-  acceptable_modes?: RoutedMode[];
+export const additionalModes = ["multi-step", "auto"] as const;
+export const experimentalModes = ["pure-local", "standard-rerank", "auto-cost",
+  "global-static", "global-dynamic", "global-hierarchical"] as const;
+export const supplementaryModes = [...additionalModes, ...experimentalModes];
+export type EvaluationMode = SearchMode | typeof supplementaryModes[number];
+
+export const evaluationNames: Record<EvaluationMode, string> = {
+  standard: "Standard RAG", "multi-step": "Multi-step RAG", "local-graph": "Local Graph RAG",
+  "global-graph": "Global Graph RAG", auto: "Auto", "pure-local": "Pure Local Graph RAG",
+  "standard-rerank": "Standard RAG + reranking", "auto-cost": "Cost-aware Auto",
+  "global-static": "Global · static", "global-dynamic": "Global · dynamic",
+  "global-hierarchical": "Global · hierarchical",
 };
-type Summary = {
+
+export const retrievalMetrics = {
+  source_recall: "Source Recall", contextual_recall: "Contextual Recall", contextual_precision: "Contextual Precision",
+  contextual_relevancy: "Contextual Relevancy", mrr: "MRR@4", ndcg: "NDCG@4",
+};
+export const generationMetrics = {
+  faithfulness: "Faithfulness", answer_relevancy: "Answer Relevancy", answer_correctness: "Answer Correctness",
+  source_faithfulness: "Original Evidence Faithfulness",
+};
+type Metric = { score: number | null; reason?: string; error?: string };
+type MetricMean = { mean: number | null; measured: number };
+type Performance = {
+  cost_usd?: number | null; token_usage?: TokenUsage | null; embedding_calls?: number | null; embedding_tokens?: number | null;
+  judge_cost_usd?: number | null; judge_token_usage?: TokenUsage | null; judge_calls?: number | null; judge_seconds?: number | null;
+  rerank_seconds?: number | null; rerank_load_seconds?: number | null;
+};
+export type Question = { id: string; type: string; question: string; expected_answer: string; required_sources: string[] };
+export type GoldenSet = { sha256: string; questions: number };
+type Calls = { llm: number; vector_searches: number; graph_queries: number };
+export type Result = Question & GraphEvidence & SearchDetails & Performance & {
+  answer: string | null; sources: Source[]; source_coverage: number | null; response_time_seconds: number;
+  error: string | null; status: string; note: string | null; calls: Calls | null;
+  acceptable_modes?: RoutedMode[];
+  metrics?: Record<string, Metric>;
+  retrieved_sources?: string[];
+  cited_references?: string[];
+  measurement_source?: string;
+};
+export type Summary = Performance & {
   total: number; successful: number; incomplete: number;
   average_source_coverage: number | null; average_response_time_seconds: number | null; calls: Calls | null;
+  metrics?: Record<string, MetricMean>;
 };
 export type Evaluation = {
-  system: SearchMode; results: Result[]; summary: Summary; categories: Record<string, Summary>; completed_at: string;
+  system: EvaluationMode; results: Result[]; summary: Summary; categories: Record<string, Summary>; completed_at: string;
   corpus: { documents: number; chunks: number; top_k: number; fingerprint: string };
+  golden_set?: GoldenSet;
   graph_snapshot?: string;
+  community_snapshot?: string | null;
+  measurement_source?: string;
+  observability?: string;
+  settings?: Record<string, unknown>;
+  routing_summary?: RoutingSummary;
 };
-export type Evaluations = Partial<Record<SearchMode, Evaluation>>;
+export type Evaluations = Partial<Record<EvaluationMode, Evaluation>>;
 type Comparison = Evaluations & Record<RoutedMode, Evaluation>;
+export type EvaluationSummary = { mode: EvaluationMode; category: string; summary: Summary };
+type RoutingSummary = { correct: number; incorrect: number; unavailable: number; accuracy: number | null;
+  routes: Partial<Record<RoutedMode, number>> };
 
 const evidenceStatuses: Record<string, string> = {
   complete: "Expected sources found", partial: "Some expected sources missing", missing: "No usable evidence",
   insufficient: "Intermediate evidence unverified", unsupported: "Question unsupported", error: "Request failed",
 };
 
-export function* evaluationSummaries(evaluations: Evaluations) {
+export function* evaluationSummaries(evaluations: Evaluations): Generator<EvaluationSummary> {
   for (const mode of [...comparisonModes, ...supplementaryModes]) {
     const run = evaluations[mode];
     if (!run) continue;
@@ -41,12 +80,28 @@ export function* evaluationSummaries(evaluations: Evaluations) {
   }
 }
 
-export function coverage(value: number | null) { return value === null ? "—" : `${(value * 100).toFixed(1)}%`; }
-export function seconds(value: number | null) { return value === null ? "—" : `${value.toFixed(2)} s`; }
+export function coverage(value?: number | null) { return value == null ? "—" : `${(value * 100).toFixed(1)}%`; }
+export function seconds(value?: number | null) { return value == null ? "—" : `${value.toFixed(2)} s`; }
+export function dollars(value?: number | null) { return value == null ? "—" : `$${value.toFixed(6)}`; }
 
-export function evidenceStatus(status: string, mode?: SearchMode) {
+export function metricMean(summary: Summary, key: string) {
+  const metric = summary.metrics?.[key];
+  if (metric) return metric;
+  if (key === "source_recall" && summary.average_source_coverage != null) {
+    return { mean: summary.average_source_coverage, measured: summary.successful };
+  }
+  return { mean: null, measured: 0 };
+}
+
+export function metricScore(result: Result, key: string): Metric {
+  const metric = result.metrics?.[key];
+  if (metric) return metric;
+  return { score: key === "source_recall" ? result.source_coverage : null };
+}
+
+export function evidenceStatus(status: string, mode?: EvaluationMode) {
   if (status === "insufficient" && mode === "global-graph") return "Insufficient report evidence";
-  if (status === "insufficient" && mode === "local-graph") return "Insufficient graph evidence";
+  if (status === "insufficient" && (mode === "local-graph" || mode === "pure-local")) return "Insufficient graph evidence";
   return evidenceStatuses[status] ?? status;
 }
 
@@ -62,7 +117,16 @@ export function tokens(usage: TokenUsage) {
   return `${usage.total_tokens} model tokens (${usage.input_tokens} input, ${usage.output_tokens} output)`;
 }
 
-export function routingSummary(results: Result[]) {
+export function tokenPair(usage?: TokenUsage | null) {
+  return usage ? `${usage.input_tokens} / ${usage.output_tokens}` : "—";
+}
+
+export function routingSummary(results: Result[], scored?: RoutingSummary) {
+  if (scored) {
+    const routes = Object.entries(scored.routes).map(([mode, count]) => `${evaluationNames[mode as RoutedMode]} ${count}`);
+    const summary = `${scored.correct} correct, ${scored.incorrect} incorrect, ${scored.unavailable} unavailable · Accuracy ${coverage(scored.accuracy)}`;
+    return routes.length ? `${summary} · ${routes.join(", ")}` : summary;
+  }
   let correct = 0, incorrect = 0, unavailable = 0;
   for (const result of results) {
     if (!result.acceptable_modes?.length) continue;
@@ -92,7 +156,13 @@ export function routeDetails(result: SearchDetails & { acceptable_modes?: Routed
 }
 
 export function globalSummary(retrieval: NonNullable<SearchDetails["global_retrieval"]>) {
-  return `Reports mapped ${retrieval.reports_selected}/${retrieval.reports_available} · Useful parts ${retrieval.positive_answers}, used ${retrieval.used_answers} · Context ${retrieval.context_tokens} tokens`;
+  const parts = [`Reports mapped ${retrieval.reports_selected}/${retrieval.reports_available}`,
+    `Useful parts ${retrieval.positive_answers}, used ${retrieval.used_answers}`,
+    `Context ${retrieval.context_tokens} tokens`];
+  if (retrieval.selection && retrieval.selection_calls != null) {
+    parts.unshift(`${retrieval.selection} selection · ${retrieval.selection_calls} selector calls`);
+  }
+  return parts.join(" · ");
 }
 
 export function retrievalSummary(retrieval: Retrieval) {
@@ -120,9 +190,12 @@ function graphLines(subgraph: Subgraph) {
   return lines.join("\n");
 }
 
-function matchesComparison(run: Evaluation | undefined, mode: SearchMode, baseline: Evaluation): run is Evaluation {
+function matchesComparison(run: Evaluation | undefined, mode: EvaluationMode, baseline: Evaluation): run is Evaluation {
   if (!run || run.system !== mode || !run.completed_at) return false;
   const { corpus, results } = baseline;
+  if (run.golden_set?.sha256 !== baseline.golden_set?.sha256 || run.golden_set?.questions !== baseline.golden_set?.questions) return false;
+  if (run.golden_set && run.golden_set.questions !== results.length) return false;
+  if (JSON.stringify(run.settings) !== JSON.stringify(baseline.settings)) return false;
   if (run.summary.total !== results.length || run.results.length !== results.length) return false;
   if (run.corpus.fingerprint !== corpus.fingerprint || run.corpus.documents !== corpus.documents ||
       run.corpus.chunks !== corpus.chunks || run.corpus.top_k !== 4) return false;
@@ -153,10 +226,13 @@ export function evaluationReport(evaluations: Evaluations): string {
   const baseline = evaluations.standard;
   // Optional runs appear in the export only when they used the same corpus and questions.
   const runs: Evaluations = {};
-  const modes: SearchMode[] = [];
+  const modes: EvaluationMode[] = [];
   for (const mode of [...comparisonModes, ...supplementaryModes]) {
     const run = evaluations[mode];
-    if (mode === "auto" && run?.graph_snapshot !== evaluations["global-graph"].graph_snapshot) continue;
+    const graph = evaluations["global-graph"];
+    if ((mode === "auto" || mode === "auto-cost" || mode.startsWith("global-") && mode !== "global-graph") &&
+        (run?.graph_snapshot !== graph.graph_snapshot || run?.community_snapshot !== graph.community_snapshot)) continue;
+    if (mode === "pure-local" && run?.graph_snapshot !== graph.graph_snapshot) continue;
     if (matchesComparison(run, mode, baseline)) {
       runs[mode] = run;
       modes.push(mode);
@@ -170,23 +246,53 @@ export function evaluationReport(evaluations: Evaluations): string {
     "- Local Graph RAG searches entity neighborhoods and uses Standard RAG when the graph evidence is insufficient. Individual answers identify that fallback.",
     "- Global Graph RAG maps community reports, ranks useful partial answers and synthesizes the strongest evidence.",
     "",
-    "Source coverage measures retrieved expected documents, not answer correctness. Times describe these runs, not a performance guarantee. Model calls include planning, extraction retries and answer generation. Counts cover finished questions, exclude readiness checks and are unavailable for errors. Model token usage is shown where reported by the API.", "",
+    "Source Recall measures the fraction of expected documents retrieved. MRR and NDCG use distinct documents in first-occurrence order where a source ranking is available. Model usage comes from provider responses.", "",
     "## Results", "",
-    "| Mode | Category | Finished | Source coverage | Average time |",
+    "| Mode | Category | Finished | Source Recall | Average time |",
     "|---|---|---:|---:|---:|",
   ];
   for (const { mode, category, summary } of evaluationSummaries(runs)) {
     lines.push(`| ${evaluationNames[mode]} | ${category} | ${summary.successful}/${summary.total} | ${coverage(summary.average_source_coverage)} | ${seconds(summary.average_response_time_seconds)} |`);
   }
-  lines.push("", "Averages include finished questions, including incomplete retrieval; errors are listed below.", "");
+  if (baseline.golden_set) {
+    const graph = evaluations["global-graph"];
+    lines.push("", `Golden Set SHA-256 \`${baseline.golden_set.sha256}\`. Corpus \`${baseline.corpus.fingerprint}\`. Graph \`${graph.graph_snapshot ?? "unavailable"}\`. Community index \`${graph.community_snapshot ?? "unavailable"}\`.`);
+  }
+  if (modes.some(mode => runs[mode]?.summary.metrics)) {
+    const summaries = Array.from(evaluationSummaries(runs));
+    for (const [title, group] of [["Retrieval metrics", retrievalMetrics], ["Generation metrics", generationMetrics]] as const) {
+      lines.push("", `## ${title}`, "", `| Mode | Category | ${Object.values(group).join(" | ")} |`,
+                 `|---|---|${Object.keys(group).map(() => "---:|").join("")}`);
+      for (const { mode, category, summary } of summaries) {
+        const values = Object.keys(group).map(key => {
+          const metric = metricMean(summary, key);
+          return `${coverage(metric.mean)} (${metric.measured}/${summary.total})`;
+        });
+        lines.push(`| ${evaluationNames[mode]} | ${category} | ${values.join(" | ")} |`);
+      }
+    }
+    lines.push("", "Scores are means with measured and total question counts in parentheses.", "",
+               "## Performance", "",
+               "| Mode | Category | Answer avg. | Search input / output | Search cost | Judge calls | Judge input / output | Judge time (total) | Judge cost | Rerank (total) |",
+               "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+    for (const { mode, category, summary } of summaries) {
+      lines.push(`| ${evaluationNames[mode]} | ${category} | ${seconds(summary.average_response_time_seconds)} | ${tokenPair(summary.token_usage)} | ${dollars(summary.cost_usd)} | ${summary.judge_calls ?? "—"} | ${tokenPair(summary.judge_token_usage)} | ${seconds(summary.judge_seconds)} | ${dollars(summary.judge_cost_usd)} | ${seconds(summary.rerank_seconds)} |`);
+    }
+  }
+  lines.push("", "Averages include finished questions with incomplete retrieval. Question results include errors.", "");
   for (const mode of modes) {
     const run = runs[mode]!;
-    lines.push(`${evaluationNames[mode]} — completed ${run.completed_at}; ${work(run.summary.calls)}.`, "");
+    lines.push(`${evaluationNames[mode]} completed ${run.completed_at}. ${work(run.summary.calls)}.`, "");
+    if (run.measurement_source) lines.push(`Measurement source: ${run.measurement_source}.`, "");
+    if (run.observability) lines.push(`Langfuse: ${run.observability}.`, "");
   }
-  if (runs.auto) {
-    const summary = routingSummary(runs.auto.results);
-    if (summary) lines.push("## Routing", "", summary, "");
+  const routing = [];
+  for (const mode of ["auto", "auto-cost"] as const) {
+    const run = runs[mode];
+    const summary = routingSummary(run?.results ?? [], run?.routing_summary);
+    if (summary) routing.push(`- ${evaluationNames[mode]} · ${summary}`);
   }
+  if (routing.length) lines.push("## Routing", "", ...routing, "");
   lines.push("## Answers", "");
   for (let index = 0; index < baseline.results.length; index++) {
     const expected = baseline.results[index];
@@ -196,11 +302,31 @@ export function evaluationReport(evaluations: Evaluations): string {
       const item = runs[mode]!.results[index];
       lines.push(`**${evaluationNames[mode]}**`, "", quote(item.answer ?? "No answer returned."), "");
       const references = item.sources.map(source => source.reference);
-      lines.push(`Retrieved sources: ${references.length ? references.join(", ") : "none"}.`, "",
-                 `Source coverage: ${coverage(item.source_coverage)} · Time: ${seconds(item.response_time_seconds)} · Evidence: ${evidenceStatus(item.status, item.routed_mode ?? mode)} · ${work(item.calls)}.`, "");
+      if (item.retrieved_sources) {
+        lines.push(`Retrieved documents: ${item.retrieved_sources.join(", ") || "none"}. Returned sources: ${references.join(", ") || "none"}.`, "");
+      } else {
+        lines.push(`Retrieved sources: ${references.join(", ") || "none"}.`, "");
+      }
+      if (item.cited_references) lines.push(`Answer citations: ${item.cited_references.join(", ") || "none"}.`, "");
+      const recallLabel = item.metrics ? "Source Recall" : "Source coverage";
+      lines.push(`${recallLabel}: ${coverage(item.source_coverage)} · Time: ${seconds(item.response_time_seconds)} · Evidence: ${evidenceStatus(item.status, item.routed_mode ?? mode)} · ${work(item.calls)}.`, "");
       if (item.error) lines.push(`Error: ${item.error}`, "");
       if (item.note) lines.push(`Note: ${item.note}`, "");
+      if (item.measurement_source && item.measurement_source !== runs[mode]?.measurement_source) {
+        lines.push(`Measurement source: ${item.measurement_source}.`, "");
+      }
       if (item.token_usage) lines.push(`${tokens(item.token_usage)}.`, "");
+      if (item.metrics) {
+        for (const group of [retrievalMetrics, generationMetrics]) {
+          const labels = Object.entries(group);
+          const scores = labels.map(([key, label]) => `${label} ${coverage(metricScore(item, key).score)}`);
+          lines.push(scores.join(" · "), "");
+        }
+        lines.push(`Estimated search cost ${dollars(item.cost_usd)} · Judge ${item.judge_calls ?? "—"} calls, ${tokenPair(item.judge_token_usage)} input/output, ${seconds(item.judge_seconds)}, ${dollars(item.judge_cost_usd)}.`, "");
+        if (item.rerank_seconds != null) lines.push(`Reranking ${seconds(item.rerank_seconds)} · Initial model load ${seconds(item.rerank_load_seconds)}.`, "");
+        const correctness = metricScore(item, "answer_correctness");
+        if (correctness.reason) lines.push("Correctness rationale", "", quote(correctness.reason), "");
+      }
       const route = routeDetails(item);
       if (route) lines.push(`${route}.`, "");
       if (item.global_retrieval) lines.push(`${globalSummary(item.global_retrieval)}.`, "");
@@ -218,7 +344,7 @@ export function evaluationReport(evaluations: Evaluations): string {
     observations += examples.length;
     for (const item of examples) {
       let reason = item.error || item.note || "Some expected source documents were not retrieved.";
-      const retrieved = new Set(item.sources.map(source => source.source));
+      const retrieved = new Set(item.retrieved_sources ?? item.sources.map(source => source.source));
       const missing = item.required_sources.filter(source => !retrieved.has(source));
       if (!item.error && missing.length) reason += ` Missing: ${missing.join(", ")}.`;
       if (mode === "standard" && !item.error && item.required_sources.length > top_k) {

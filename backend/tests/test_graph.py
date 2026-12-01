@@ -51,36 +51,39 @@ class DocumentGraphTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "chunk number"):
             graph_store.document_rows([invalid])
 
-    def test_batched_cypher_uses_parameters_and_rejects_unknown_relationships(self):
-        nodes = {"lead": graph_store.EntityNode("Person", "Mira"),
-                 "project": graph_store.EntityNode("Project", "Atlas")}
-        proof = graph_store.Evidence("details.md", "Mira leads Atlas.", "chunk")
-        nodes["lead"].add_observation("Project lead\nOn call", proof)
+    def test_batched_cypher_keeps_distinct_open_types_and_validates_proofs(self):
+        proof = graph_store.Evidence("details.md", "Mira hosts the quarterly session.", "chunk")
+        nodes = {"lead": graph_store.EntityNode("Person", "Mira", embedding=[1.0]),
+                 "session": graph_store.EntityNode("Meeting", "Quarterly review", embedding=[0.0])}
+        nodes["lead"].add_observation("Meeting lead\nOn call", proof)
         nodes["lead"].add_observation("Team member", proof)
-        nodes["lead"].embedding = [1.0]
-        nodes["project"].embedding = [0.0]
         tx = Mock()
+        tx.run.return_value.single.return_value = {"total": len(nodes)}
         dataset = graph_store.EXTRACTED_UPLOADS
-        graph_store.write_knowledge_graph(tx, nodes, {("lead", "LEADS", "project"): [proof]}, "owner")
-        self.assertEqual(tx.run.call_count, 3)
+        links = {("lead", "HOSTS", "session"): [proof], ("lead", "ATTENDS", "session"): [proof]}
+        graph_store.write_knowledge_graph(tx, nodes, links, "owner")
+        self.assertEqual(tx.run.call_count, 2)
         for invocation in tx.run.call_args_list:
-            query = invocation.args[0]
-            self.assertTrue(query.lstrip().startswith("UNWIND $rows AS row"))
-            self.assertNotIn("Mira", query)
-            self.assertNotIn(":Entity", query)
+            self.assertNotIn("Mira", invocation.args[0])
+            self.assertIn(":Entity", invocation.args[0])
             self.assertEqual(invocation.kwargs["dataset"], dataset)
-        stored_person = tx.run.call_args_list[0].kwargs["rows"][0]
-        self.assertEqual(stored_person["description"], "Project lead\nOn call\nTeam member")
+        stored_person, stored_meeting = tx.run.call_args_list[0].kwargs["rows"]
+        self.assertEqual(stored_person["description"], "Meeting lead\nOn call\nTeam member")
         self.assertEqual(stored_person["quotes"], [proof.quote])
         self.assertEqual(stored_person["upload_embedding"], [1.0])
+        self.assertEqual(stored_meeting["type"], "Meeting")
         self.assertEqual(tx.run.call_args_list[0].kwargs["owner"], "owner")
-        stored_link = tx.run.call_args.kwargs["rows"][0]["properties"]
-        self.assertEqual(stored_link, {"evidence_sources": ["details.md"], "quotes": ["Mira leads Atlas."], "chunk_ids": ["chunk"]})
-        for kind, evidence in (("REMOVE", [proof]), ("LEADS", []), ("SUPPLIES", [proof])):
+        self.assertIn("kind:link.kind", tx.run.call_args.args[0])
+        stored_links = tx.run.call_args.kwargs["links"]
+        self.assertEqual([link["kind"] for link in stored_links], ["HOSTS", "ATTENDS"])
+        self.assertEqual(stored_links[0]["proof"], {"evidence_sources": [proof.source],
+                                                   "quotes": [proof.quote], "chunk_ids": [proof.chunk_id]})
+        for link, proofs in [(("lead", "", "session"), [proof]), (("lead", "HOSTS", "session"), []),
+                             (("lead", "HOSTS", "missing"), [proof])]:
             with self.assertRaisesRegex(ValueError, "Invalid relationship"):
-                graph_store.write_knowledge_graph(tx, nodes, {("lead", kind, "project"): evidence}, "owner")
-        with self.assertRaisesRegex(ValueError, "Unknown node label"):
-            graph_store.write_knowledge_graph(tx, {"bad": graph_store.EntityNode("ArbitraryLabel", "A")}, {}, None)
+                graph_store.write_knowledge_graph(tx, nodes, {link: proofs}, "owner")
+        with self.assertRaisesRegex(ValueError, "Missing entity type or embedding"):
+            graph_store.write_knowledge_graph(tx, {"bad": graph_store.EntityNode("", "A")}, {}, None)
 
 
 if __name__ == "__main__":

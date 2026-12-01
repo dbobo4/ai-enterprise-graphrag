@@ -5,7 +5,9 @@ import re
 from pydantic import BaseModel, ConfigDict, Field
 
 from app import graph_store
-from app.contracts import Answer, CommunityReport, GlobalRetrieval, Source
+from app.config import get_settings
+from app.contracts import Answer, CommunityReport, GlobalRetrieval, GlobalSelection, Source, evaluation_evidence
+from app.observability import evaluation_span, langchain_config
 from app.rag import MISSING_EVIDENCE, chat_model, count_tokens
 
 REDUCE_TOKEN_BUDGET = 3200
@@ -47,7 +49,7 @@ class ReportSelection(BaseModel):
     ids: list[str]
 
 
-def select_reports(question: str, reports: list[CommunityReport]) -> list[CommunityReport]:
+def select_reports(question: str, reports: list[CommunityReport], seed_only: bool = False) -> list[CommunityReport]:
     if not reports:
         return []
     choices = {}
@@ -60,7 +62,7 @@ def select_reports(question: str, reports: list[CommunityReport]) -> list[Commun
     selector = chat_model(max_tokens=800).with_structured_output(ReportSelection, strict=True)
     result = selector.invoke([
         ("system", SELECT_PROMPT), ("human", f"Question: {question}\n\nReports:\n{summaries}"),
-    ])
+    ], config=langchain_config("global-selector", seed_only))
     selected = set(result.ids)
     if not selected.issubset(choices):
         raise ValueError("The report selector returned an unknown report ID.")
@@ -72,14 +74,16 @@ def map_input(question: str, report: CommunityReport) -> str:
     return f'Question: {question}\n\nReport: {report["title"]}\n{report["summary"]}\nSources: {references}'
 
 
-def map_reports(question: str, reports: list[CommunityReport]) -> dict[str, MapAnswer]:
+def map_reports(question: str, reports: list[CommunityReport], seed_only: bool = False) -> dict[str, MapAnswer]:
     if not reports:
         return {}
     mapper = chat_model(max_tokens=MAP_OUTPUT_TOKENS).with_structured_output(MapAnswer, strict=True)
     messages = []
     for report in reports:
         messages.append([("system", MAP_PROMPT), ("human", map_input(question, report))])
-    results = mapper.batch(messages, config={"max_concurrency": MAP_CONCURRENCY})
+    config = langchain_config("global-map", seed_only)
+    config["max_concurrency"] = MAP_CONCURRENCY
+    results = mapper.batch(messages, config=config)
     answers = {}
     for report, result in zip(reports, results, strict=True):
         answers[report["id"]] = result
@@ -88,8 +92,10 @@ def map_reports(question: str, reports: list[CommunityReport]) -> dict[str, MapA
 
 def select_answers(reports: list[CommunityReport], partial_answers: dict[str, MapAnswer],
                    include_zero: bool = False,
-                   token_budget: int = REDUCE_TOKEN_BUDGET) -> tuple[str, dict[str, Source], GlobalRetrieval]:
+                   token_budget: int = REDUCE_TOKEN_BUDGET, seed_only: bool = False) -> tuple[str, dict[str, Source], GlobalRetrieval]:
     context = ""
+    evidence = evaluation_evidence.get() if seed_only else None
+    blocks, found_sources, admitted = [], [], {}
     sources: dict[str, Source] = {}
     stats: GlobalRetrieval = {
         "reports_available": len(reports),
@@ -112,19 +118,27 @@ def select_answers(reports: list[CommunityReport], partial_answers: dict[str, Ma
 
         answer = partial.answer if references else ""
         entry = f'\n\nUsefulness: {partial.score}\n{answer}\nSources: {", ".join(references)}'
+        if evidence is not None:
+            found_sources.extend(allowed[reference]["source"] for reference in references)
         tokens = count_tokens(context + entry)
         if tokens > token_budget:
             continue
         context += entry
+        if evidence is not None:
+            blocks.append(entry)
+            admitted[report["id"]] = references
         stats["used_answers"] += 1
         stats["context_tokens"] = tokens
         for reference in references:
             sources.setdefault(reference, allowed[reference])
+    if evidence is not None:
+        evidence.update(context=blocks, retrieved_sources=list(dict.fromkeys(found_sources)), ranked_sources=None)
+        evidence["admitted_report_refs"] = admitted
     return context, sources, stats
 
 
 def reduce_answers(question: str, context: str, sources: dict[str, Source], stats: GlobalRetrieval,
-                   k: int = 4) -> Answer:
+                   k: int = 4, seed_only: bool = False) -> Answer:
     calls = {"llm": 0, "vector_searches": 0, "graph_queries": 0}
     result: Answer = {"answer": MISSING_EVIDENCE, "sources": [], "status": "insufficient", "top_k": k,
                       "calls": calls, "global_retrieval": stats}
@@ -132,6 +146,9 @@ def reduce_answers(question: str, context: str, sources: dict[str, Source], stat
         return result
 
     reducer = chat_model(max_tokens=REDUCE_OUTPUT_TOKENS).with_structured_output(CitedAnswer, strict=True)
+    config = langchain_config("global-reduce", seed_only)
+    if config:
+        reducer = reducer.with_config(config)
     calls["llm"] += 1
     reduced = reducer.invoke([
         ("system", REDUCE_PROMPT), ("human", f"Question: {question}\n\nPartial answers:{context}"),
@@ -145,11 +162,61 @@ def reduce_answers(question: str, context: str, sources: dict[str, Source], stat
     return result
 
 
-def global_answer(question: str, k: int, seed_only: bool = True) -> Answer:
-    reports = graph_store.read_community_reports(seed_only=seed_only)
-    partial_answers = map_reports(question, reports)
-    context, sources, stats = select_answers(reports, partial_answers)
-    result = reduce_answers(question, context, sources, stats, k)
-    result["calls"]["llm"] += len(reports)
+def hierarchical_reports(question: str, reports: list[CommunityReport],
+                         seed_only: bool) -> tuple[list[CommunityReport], int, int]:
+    children: dict[str | None, list[CommunityReport]] = {}
+    for report in reports:
+        children.setdefault(report.get("parent"), []).append(report)
+
+    frontier = children.get(None, [])
+    parents = []
+    chosen = []
+    calls = considered = 0
+    while frontier:
+        calls += 1
+        considered += len(frontier)
+        selected = select_reports(question, frontier, seed_only)
+        coverage = {}
+        for report in selected:
+            covered = coverage.setdefault(report.get("parent"), set())
+            covered.update(source["reference"] for source in report["sources"])
+        for parent in parents:
+            references = {source["reference"] for source in parent["sources"]}
+            if references - coverage.get(parent["id"], set()):
+                chosen.append(parent)
+
+        parents = []
+        frontier = []
+        for report in selected:
+            descendants = children.get(report["id"], [])
+            if descendants:
+                parents.append(report)
+                frontier.extend(descendants)
+            else:
+                chosen.append(report)
+    return chosen, calls, considered
+
+
+def global_answer(question: str, k: int, seed_only: bool = True,
+                  selection: GlobalSelection | None = None) -> Answer:
+    selection = selection or get_settings().global_report_selection
+    with evaluation_span("report-selection", seed_only):
+        selection_calls = considered = 0
+        if selection == "hierarchical":
+            reports = graph_store.read_community_reports(None, seed_only=seed_only)
+            selected, selection_calls, considered = hierarchical_reports(question, reports, seed_only)
+        else:
+            reports = graph_store.read_community_reports(seed_only=seed_only)
+            selected = reports
+            if selection == "dynamic":
+                selected = select_reports(question, reports, seed_only)
+                selection_calls, considered = 1, len(reports)
+    partial_answers = map_reports(question, selected, seed_only)
+    with evaluation_span("global-context", seed_only):
+        context, sources, stats = select_answers(selected, partial_answers, seed_only=seed_only)
+    stats.update(selection=selection, reports_available=len(reports), reports_considered=considered,
+                 selection_calls=selection_calls, map_calls=len(selected), reduce_calls=int(bool(context)))
+    result = reduce_answers(question, context, sources, stats, k, seed_only)
+    result["calls"]["llm"] += selection_calls + len(selected)
     result["calls"]["graph_queries"] = 1
     return result

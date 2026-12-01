@@ -71,7 +71,7 @@ class MultiStepConnectionTests(unittest.TestCase):
                     make = stack.enter_context(patch.object(chat, "make_retriever", return_value=Mock(ainvoke=AsyncMock(return_value=[document]))))
                     model = rag.chat_model()
                     self.assertIs(model.root_async_client._client, rag.chat_model().root_async_client._client)
-                    response = api.post("/api/evaluate", json={"system": "multi-step"})
+                    response = api.post("/api/evaluate", json={"system": "multi-step", "judge": False})
                     try:
                         result = response.json()
                         failed = []
@@ -79,8 +79,8 @@ class MultiStepConnectionTests(unittest.TestCase):
                             if item["error"]:
                                 failed.append(item["id"])
                         self.assertEqual(failed, [], f"Technical failures: {failed}")
-                        self.assertEqual(result["summary"]["successful"], 12)
-                        self.assertEqual(schemas, ["QueryPlan", "GroundedFact", None] * 12)
+                        self.assertEqual(result["summary"]["successful"], len(QUESTIONS))
+                        self.assertEqual(schemas, ["QueryPlan", "GroundedFact", None] * len(QUESTIONS))
                         for item in result["results"]:
                             self.assertEqual(item["answer"], "Nóra Varga [Source: projects/atlas.md#0]")
                             self.assertEqual(item["sources"][0]["reference"], "projects/atlas.md#0")
@@ -111,12 +111,12 @@ class MultiStepConnectionTests(unittest.TestCase):
             make = stack.enter_context(patch.object(chat, "make_retriever", return_value=Mock()))
             shared = stack.enter_context(patch.object(chat, "multi_step_documents", side_effect=documents))
             stack.enter_context(patch.object(chat, "answer_chain", return_value=chain))
-            evaluated = api.post("/api/evaluate", json={"system": "multi-step"})
+            evaluated = api.post("/api/evaluate", json={"system": "multi-step", "judge": False})
             stream = api.post("/api/chat/stream", json={"question": "Offline question?", "mode": "multi-step"})
-        self.assertEqual(evaluated.json()["summary"]["successful"], 12)
-        self.assertEqual(shared.await_count, 13)
+        self.assertEqual(evaluated.json()["summary"]["successful"], len(QUESTIONS))
+        self.assertEqual(shared.await_count, len(QUESTIONS) + 1)
         self.assertTrue(all(loop is loops[0] for loop in loops))
-        self.assertEqual(make.call_args_list[:-1], [call(db.return_value, 4, True, filename=None)] * 12)
+        self.assertEqual(make.call_args_list[:-1], [call(db.return_value, 4, True, filename=None)] * len(QUESTIONS))
         self.assertEqual(make.call_args_list[-1], call(db.return_value, 4, False, filename=None))
         self.assertIn('"type": "done"', stream.text)
         self.assertIn("Offline grounded answer", stream.text)
@@ -160,7 +160,7 @@ class MultiStepConnectionTests(unittest.TestCase):
                     answer.ainvoke.side_effect = failure
                 stack.enter_context(patch.object(chat, "answer_chain", return_value=answer))
                 with self.assertLogs("app.evaluation", level="ERROR") as logs:
-                    response = api.post("/api/evaluate", json={"system": "multi-step"})
+                    response = api.post("/api/evaluate", json={"system": "multi-step", "judge": False})
                 result = response.json()["results"][0]
                 self.assertEqual(result["status"], "error")
                 self.assertIsNone(result["answer"])
@@ -217,10 +217,18 @@ class CorpusTests(unittest.TestCase):
             "Q06": ["DataLoom Zrt.", "Project Atlas Archive", "Nóra Váradi"],
             "Q07": ["2026-09-18", "Project Atlas", "NovaCloud Ltd.", "SafeDesk Kft.", "hosting", "alert monitoring"],
             "Q08": ["Project Atlas Archive", "Nóra Váradi", "works in Operations"],
-            "Q09": ["2026-11-15", "2027-02-12", "2027-01-20", "2026-12-15", "2026-12-01", "2027-01-11"],
-            "Q10": ["NovaCloud Ltd.", "SafeDesk Kft.", "GreenWire Zrt.", "ClearID Kft.", "DataLoom Zrt.", "ClearID Audit Kft."],
-            "Q11": ["faulty firmware", "incorrect gateway routing", "print queue quota", "repeated timeouts", "duplicate alert subscription", "incompatible date format"],
+            "Q09": ["old entry point", "time spent reconciling the audit queue", "named manual appointment"],
+            "Q10": ["approved firmware", "technical acceptance", "incident owner"],
+            "Q11": ["submission order", "checked for duplicates", "retries with bounded timeouts"],
             "Q12": ["30 days", "5 days before expiry", "once per year", "quarterly", "24 months", "12 months"],
+            "Q13": ["signed cabinet diagram", "reconciled serial-number inventory"],
+            "Q14": ["the fourth working day"],
+            "Q15": ["2026-10-16", "duplicate alert subscription", "Péter Varga leads Project Beacon Lab",
+                    "Finance testing requests use cost centre F-27"],
+            "Q16": ["ClearID Audit Kft. supplies terminal access audits for Project Bridge North",
+                    "Miklós Fekete leads Project Bridge North", "Access requests must include a shift and a station number"],
+            "Q17": ["a successful receipt confirms delivery to storage", "page order, signatures, permissions", "a new review signature"],
+            "Q18": ["a named approval request", "which tasks were observed", "observed terminal session"],
         }
         categories, seen = {}, set()
         for question in QUESTIONS:
@@ -234,7 +242,7 @@ class CorpusTests(unittest.TestCase):
             context = "\n".join(texts).casefold()
             for fact in evidence[question["id"]]:
                 self.assertIn(fact.casefold(), context, (question["id"], fact))
-        self.assertEqual(categories, {"local": 4, "multi-hop": 4, "global": 4})
+        self.assertEqual(categories, {"local": 6, "multi-hop": 6, "global": 6})
 
 
 class OfflineEmbeddings(Embeddings):
@@ -325,15 +333,16 @@ class EvaluationModeTests(unittest.TestCase):
             for mode, handler in (("standard", "answer"), ("multi-step", "answer_multi_step"), ("local-graph", "with_local_fallback")):
                 for response in handlers.values():
                     response.reset_mock()
-                response = client.post("/api/evaluate", json={"system": mode, "top_k": 12, "seed_only": False, "filename": "upload.txt"})
+                response = client.post("/api/evaluate", json={"system": mode, "judge": False, "top_k": 12,
+                                                              "seed_only": False, "filename": "upload.txt"})
                 self.assertEqual(response.status_code, 200, response.text)
                 result = response.json()
                 self.assertEqual(result["system"], mode)
                 self.assertEqual((result["corpus"]["chunks"], result["corpus"]["top_k"]), (158, 4))
                 self.assertTrue(result["completed_at"])
-                self.assertEqual(result["summary"]["incomplete"], 12)
+                self.assertEqual(result["summary"]["incomplete"], len(QUESTIONS))
                 for name, respond in handlers.items():
-                    self.assertEqual(respond.call_count, 12 if name == handler else 0)
+                    self.assertEqual(respond.call_count, len(QUESTIONS) if name == handler else 0)
                 for question, invocation in zip(QUESTIONS, handlers[handler].call_args_list):
                     self.assertEqual(invocation.args, (question["question"], 4))
                     self.assertEqual(invocation.kwargs, {"seed_only": True} if mode == "standard" else {})
@@ -341,7 +350,7 @@ class EvaluationModeTests(unittest.TestCase):
     def test_evaluation_refuses_unsynchronized_seed_data_before_model_calls(self):
         with TestClient(main.app) as client, patch.object(main, "load_questions", return_value=QUESTIONS), patch.object(evaluation, "corpus_status", return_value={"seed_ready": False}), patch.object(evaluation, "local_status", return_value={"ready": False}), patch.object(evaluation, "answer") as standard, patch.object(evaluation, "answer_multi_step") as multi, patch.object(evaluation, "with_local_fallback") as graphs:
             for mode in ("standard", "multi-step", "local-graph"):
-                self.assertEqual(client.post("/api/evaluate", json={"system": mode}).status_code, 409)
+                self.assertEqual(client.post("/api/evaluate", json={"system": mode, "judge": False}).status_code, 409)
             standard.assert_not_called()
             multi.assert_not_called()
             graphs.assert_not_called()
@@ -350,7 +359,7 @@ class EvaluationModeTests(unittest.TestCase):
         first = {"documents": 34, "chunks": 158, "top_k": 4, "fingerprint": "before"}
         second = dict(first, fingerprint="after")
         with TestClient(main.app) as client, patch.object(main, "load_questions", return_value=QUESTIONS[:1]), patch.object(evaluation, "corpus_status", return_value={"seed_ready": True}), patch.object(evaluation, "seed_manifest", side_effect=[first, second]), patch.object(evaluation, "answer", return_value={"answer": "Offline answer", "sources": []}):
-            response = client.post("/api/evaluate", json={"system": "standard"})
+            response = client.post("/api/evaluate", json={"system": "standard", "judge": False})
         self.assertEqual(response.status_code, 409)
         self.assertIn("changed during evaluation", response.json()["detail"])
 
