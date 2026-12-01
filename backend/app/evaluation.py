@@ -672,6 +672,9 @@ def prepare_evaluation(questions: list[Question], system: EvaluationMode, enhanc
             if system == "drift":
                 ready = local_status()["ready"]
                 respond = drift_answer
+        elif system == "drift-off":
+            ready = local_status()["ready"]
+            respond = partial(drift_answer, exploration=False)
         elif system == "hybrid":
             from app.hybrid import HYBRID_MODES, hybrid_answer
 
@@ -696,7 +699,7 @@ def prepare_evaluation(questions: list[Question], system: EvaluationMode, enhanc
                 respond = partial(answer, seed_only=True, candidate_k=RERANK_CANDIDATES)
             else:
                 respond = partial(answer, seed_only=True)
-        if ready and (system in ("local-graph", "pure-local", "global-graph", "drift", "ppr", "hybrid",
+        if ready and (system in ("local-graph", "pure-local", "global-graph", "drift", "drift-off", "ppr", "hybrid",
                                  "auto", "auto-cost") or system in GLOBAL_CONTROLS):
             metadata["graph_snapshot"] = current_extraction_snapshot()
     except CommunityIndexUnavailable as exc:

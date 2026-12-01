@@ -65,14 +65,46 @@ def original_context(passages: list[tuple[Source, str]], budget: int) -> tuple[l
     return blocks, sources
 
 
-def retrieve_drift(question: str, seed_only: bool) -> tuple[list[tuple[Source, str]], Calls, DriftRetrieval]:
+def retrieve_passages(question: str, seed_only: bool, calls: Calls) -> tuple[list[tuple[Source, str]], bool]:
+    passages: list[tuple[Source, str]] = []
+    local = retrieve_local(question, seed_only=seed_only, passages=passages)
+    for name, count in local.calls.items():
+        calls[name] += count
+    if passages:
+        return passages, False
+    try:
+        documents = search_chunks(question, 3, seed_only=seed_only)
+    except VectorIndexUnavailable:
+        return passages, False
+    if documents is None:
+        return passages, False
+    calls["vector_searches"] += 1
+    return list(zip(source_citations(documents), (doc.page_content for doc in documents), strict=True)), True
+
+
+def retrieve_drift(question: str, seed_only: bool, exploration: bool = True
+                   ) -> tuple[list[tuple[Source, str]], Calls, DriftRetrieval]:
     budget = get_settings().local_graph_token_budget
     evidence = evaluation_evidence.get() if seed_only else None
+    stats: DriftRetrieval = {"exploration": exploration, "reports_selected": 0, "selection_calls": 0, "primer_calls": 0,
+                             "refinement_calls": 0, "final_calls": 0, "steps": [],
+                             "stop_reason": "no new questions", "context_tokens": 0}
+    calls: Calls = {"llm": 0, "vector_searches": 0, "graph_queries": 0}
+    if not exploration:
+        with evaluation_span("drift-direct-retrieval", seed_only):
+            passages, fallback = retrieve_passages(question, seed_only, calls)
+        stats["steps"].append({"question": question, "quote": "", "reference": "", "vector_fallback": fallback})
+        stats["stop_reason"] = "exploration disabled"
+        if evidence is not None:
+            retrieved = set(evidence.get("retrieved_sources", []))
+            retrieved.update(source["source"] for source, _ in passages)
+            evidence.update(retrieved_sources=sorted(retrieved), ranked_sources=None)
+        return passages, calls, stats
+
     retrieved, seen_questions, seen_passages = set(), set(), set()
     batches: list[list[tuple[Source, str]]] = []
-    stats: DriftRetrieval = {"reports_selected": 0, "selection_calls": 1, "primer_calls": 0, "refinement_calls": 0,
-                             "final_calls": 0, "steps": [], "stop_reason": "no new questions", "context_tokens": 0}
-    calls: Calls = {"llm": 1, "vector_searches": 0, "graph_queries": 1}
+    stats["selection_calls"] = 1
+    calls.update(llm=1, graph_queries=1)
     with evaluation_span("drift-report-selection", seed_only):
         reports = global_graph.select_reports(question, graph_store.read_community_reports(seed_only=seed_only), seed_only)
     report_context = ""
@@ -103,26 +135,12 @@ def retrieve_drift(question: str, seed_only: bool) -> tuple[list[tuple[Source, s
             if not normalized or normalized in seen_questions or len(follow_up) > 500:
                 continue
             seen_questions.add(normalized)
-            passages: list[tuple[Source, str]] = []
             if evidence is not None:
                 evidence.pop("retrieved_sources", None)
             with evaluation_span("drift-follow-up-retrieval", seed_only):
-                local = retrieve_local(follow_up, seed_only=seed_only, passages=passages)
-                for name, count in local.calls.items():
-                    calls[name] += count
+                passages, fallback = retrieve_passages(follow_up, seed_only, calls)
                 if evidence is not None:
                     retrieved.update(evidence.get("retrieved_sources", []))
-                fallback = False
-                if not passages:
-                    try:
-                        documents = search_chunks(follow_up, 3, seed_only=seed_only)
-                    except VectorIndexUnavailable:
-                        documents = None
-                    if documents is not None:
-                        calls["vector_searches"] += 1
-                        fallback = True
-                        for doc, source in zip(documents, source_citations(documents), strict=True):
-                            passages.append((source, doc.page_content))
             step = {"question": follow_up, "quote": "", "reference": "", "vector_fallback": fallback}
             stats["steps"].append(step)
             fresh = []
@@ -203,6 +221,6 @@ def answer_from_passages(question: str, k: int, passages: list[tuple[Source, str
     return result
 
 
-def drift_answer(question: str, k: int, seed_only: bool = True) -> Answer:
-    passages, calls, stats = retrieve_drift(question, seed_only)
+def drift_answer(question: str, k: int, seed_only: bool = True, exploration: bool = True) -> Answer:
+    passages, calls, stats = retrieve_drift(question, seed_only, exploration)
     return answer_from_passages(question, k, passages, calls, seed_only, "drift", stats)

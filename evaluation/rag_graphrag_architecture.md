@@ -746,6 +746,8 @@ The zero-score control uses the same Map output for both variants. The baseline 
 
 ## DRIFT retrieves details after a community-level orientation
 
+The `drift` mode enables exploration. The Evaluation and CLI control `drift-off` does one Local evidence search with the original question. Both paths use the same capped Standard evidence lookup if Local returns no passages, then pass verified original evidence to the same budgeted generator and citation checks. The OFF result identifies its state and records zero selector, primer and refinement calls. Auto and the four-mode comparison continue to use full DRIFT. [Ablation measurements](baseline_answers.md#drift-exploration-ablation)
+
 Imagine asking why a storage receipt alone cannot establish that an archive migration is complete. A report might mention DataLoom, archive acceptance and exception handling. The primer drafts a provisional outline and asks which claims the receipt establishes and what checks Operations still performs. Each follow-up reuses the Local graph retriever to get verified original passages. A short structured refinement returns an exact quote with a known source and can propose a new question, such as what happens when an unreadable package fails verification. Only a reply whose quote matches its cited passage can add follow-ups.
 
 ```mermaid

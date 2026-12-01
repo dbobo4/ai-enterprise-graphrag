@@ -4,7 +4,7 @@ export const searchModes: SearchMode[] = ["standard", "multi-step", "local-graph
 export const comparisonModes = ["standard", "local-graph", "global-graph", "drift"] as const;
 export const additionalModes = ["multi-step", "auto", "ppr"] as const;
 export const experimentalModes = ["pure-local", "standard-rerank", "auto-cost",
-  "global-static", "global-dynamic", "global-hierarchical", "hybrid"] as const;
+  "global-static", "global-dynamic", "global-hierarchical", "hybrid", "drift-off"] as const;
 export const supplementaryModes = [...additionalModes, ...experimentalModes];
 export type EvaluationMode = SearchMode | typeof supplementaryModes[number];
 
@@ -14,7 +14,7 @@ export const evaluationNames: Record<EvaluationMode, string> = {
   "standard-rerank": "Standard RAG + reranking", "auto-cost": "Cost-aware Auto",
   "global-static": "Global · static", "global-dynamic": "Global · dynamic",
   "global-hierarchical": "Global · hierarchical",
-  drift: "DRIFT GraphRAG", ppr: "PPR GraphRAG", hybrid: "Hybrid",
+  drift: "DRIFT GraphRAG", "drift-off": "DRIFT · exploration off", ppr: "PPR GraphRAG", hybrid: "Hybrid",
 };
 
 const deterministic = "Deterministic (custom)";
@@ -121,7 +121,7 @@ export function scoreLabel(result: Result, key: string, mode: EvaluationMode) {
   if (key === "source_faithfulness" && !global && route !== "auto" && route !== "auto-cost") {
     return "Not applicable";
   }
-  if ((key === "mrr" || key === "ndcg") && (global || ["multi-step", "drift", "ppr", "hybrid"].includes(route) || result.metrics?.[key])) {
+  if ((key === "mrr" || key === "ndcg") && (global || ["multi-step", "drift", "drift-off", "ppr", "hybrid"].includes(route) || result.metrics?.[key])) {
     return "Not applicable";
   }
   return "Not measured";
@@ -147,7 +147,7 @@ export function totalApiCost(result: Performance) {
 export function evidenceStatus(status: string, mode?: EvaluationMode) {
   if (status === "insufficient" && mode?.startsWith("global-")) return "Insufficient report evidence";
   if (status === "insufficient" && (mode === "local-graph" || mode === "pure-local" || mode === "ppr")) return "Insufficient graph evidence";
-  if (status === "insufficient" && (mode === "drift" || mode === "hybrid")) return "Insufficient original evidence";
+  if (status === "insufficient" && (mode === "drift" || mode === "drift-off" || mode === "hybrid")) return "Insufficient original evidence";
   return evidenceStatuses[status] ?? status;
 }
 
@@ -281,7 +281,7 @@ export function evaluationReport(evaluations: Evaluations): string {
     const graph = evaluations["global-graph"];
     if ((mode === "auto" || mode === "auto-cost" || mode.startsWith("global-") && mode !== "global-graph") &&
         (run?.graph_snapshot !== graph.graph_snapshot || run?.community_snapshot !== graph.community_snapshot)) continue;
-    if (["pure-local", "ppr", "hybrid"].includes(mode) && run?.graph_snapshot !== graph.graph_snapshot) continue;
+    if (["pure-local", "ppr", "hybrid", "drift-off"].includes(mode) && run?.graph_snapshot !== graph.graph_snapshot) continue;
     if (mode === "hybrid" && run?.community_snapshot && run.community_snapshot !== graph.community_snapshot) continue;
     if (matchesComparison(run, mode, baseline)) {
       runs[mode] = run;

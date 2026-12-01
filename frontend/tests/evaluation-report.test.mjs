@@ -86,6 +86,9 @@ test("Markdown preserves supplied answers, sources, all categories, timings and 
   const modes = [...comparisonModes, ...supplementaryModes];
   const runs = fixtures(modes);
   const report = evaluationReport(runs);
+  assert.ok(supplementaryModes.includes("drift-off"));
+  assert.ok(!searchModes.includes("drift-off"));
+  assert.match(report, /DRIFT · exploration off/);
   assert.match(report, /34 synthetic business documents and 158 chunks/);
   assert.match(report, /2\.53%/);
   for (const mode of modes) {

@@ -66,6 +66,7 @@ class DriftTests(unittest.TestCase):
         finally:
             evaluation_evidence.reset(token)
         vector.assert_not_called()
+        self.assertTrue(result["drift_retrieval"]["exploration"])
         self.assertEqual([call.args[0] for call in retrieve.call_args_list], list(resolved))
         self.assertEqual(result["drift_retrieval"]["stop_reason"], "round limit")
         self.assertEqual(result["calls"], {"llm": 5, "graph_queries": 7, "vector_searches": 2})
@@ -110,6 +111,51 @@ class DriftTests(unittest.TestCase):
         self.assertEqual(stats["steps"][0]["quote"], "")
         self.assertTrue(stats["steps"][0]["vector_fallback"])
         self.assertEqual(passages[0][1], document.page_content)
+
+    def test_exploration_off_uses_one_retrieval_and_the_same_grounded_answer(self):
+        from langchain_core.documents import Document
+
+        question = "Who verifies?"
+        document = Document(page_content="The operations lead verifies.", metadata={"source": "a.md", "chunk": 1})
+        source = drift.source_citations([document])[0]
+        for empty_local in (False, True):
+            with self.subTest(empty_local=empty_local):
+                def find(text, seed_only, passages):
+                    if not empty_local:
+                        passages.append((source, document.page_content))
+                    return SimpleNamespace(calls={"llm": 0, "vector_searches": 1, "graph_queries": 3})
+
+                evidence = {}
+                token = evaluation_evidence.set(evidence)
+                try:
+                    with (patch.object(drift.graph_store, "read_community_reports") as reports,
+                          patch.object(drift, "retrieve_local", side_effect=find) as retrieve,
+                          patch.object(drift, "search_chunks", return_value=[document]) as vector,
+                          patch.object(drift, "count_tokens", side_effect=len),
+                          patch.object(drift, "chat_model") as model):
+                        invoke = model.return_value.with_structured_output.return_value.invoke
+                        invoke.return_value = CitedAnswer(answer="The operations lead.", sources=[source["reference"]])
+                        answer = drift.drift_answer(question, 4, exploration=False)
+                    reports.assert_not_called()
+                    retrieve.assert_called_once()
+                    self.assertEqual(retrieve.call_args.args[0], question)
+                    if empty_local:
+                        vector.assert_called_once_with(question, 3, seed_only=True)
+                    else:
+                        vector.assert_not_called()
+                    model.assert_called_once_with(max_tokens=drift.global_graph.REDUCE_OUTPUT_TOKENS)
+                    self.assertEqual(invoke.call_args.args[0], [("system", drift.ANSWER_PROMPT),
+                                     ("human", f"Question: {question}\n{''.join(evidence['context'])}")])
+                finally:
+                    evaluation_evidence.reset(token)
+                self.assertEqual(evidence["retrieved_sources"], ["a.md"])
+                self.assertEqual(answer["sources"], [source])
+                self.assertEqual(answer["calls"], {"llm": 1, "vector_searches": 1 + empty_local, "graph_queries": 3})
+                stats = answer["drift_retrieval"]
+                self.assertFalse(stats["exploration"])
+                self.assertEqual([stats[key] for key in ("selection_calls", "primer_calls", "refinement_calls")], [0, 0, 0])
+                self.assertEqual(stats["final_calls"], 1)
+                self.assertEqual(stats["steps"][0]["vector_fallback"], empty_local)
 
 
 class HybridTests(unittest.TestCase):

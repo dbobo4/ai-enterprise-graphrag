@@ -24,7 +24,7 @@ A knowledge assistant for company documents and uploads with Standard RAG, Multi
 2. Start the application:
 
    ```bash
-   docker compose up --build
+   docker compose up -d --build --wait
    ```
 
 3. In Chat, use **Prepare documents** to index the built-in corpus for vector search.
@@ -36,7 +36,9 @@ A knowledge assistant for company documents and uploads with Standard RAG, Multi
 
 5. In Chat, use **Build community reports** under **Community index** to enable Global Graph RAG for the built-in corpus. The backend uses the pinned `graspologic-native` and `networkx` packages from [requirements.txt](backend/requirements.txt).
 
-6. Open the interfaces:
+6. Ask a question in Chat and run a mode from Evaluation. For a one-question CLI smoke test, run `docker compose exec -T backend python -m app.benchmark modern --limit 1 --modes standard --output /app/evaluation/results/smoke`. The built-in corpus and questions are sufficient for fresh runs. Archived benchmark reproduction uses the separately documented checkpoints.
+
+   Interfaces:
 
    - Chat: [http://localhost:3000](http://localhost:3000) — Choose a retrieval mode, ask questions and inspect sources.
    - Evaluation: [http://localhost:3000/evaluate](http://localhost:3000/evaluate) — Run each search system and compare results side by side.
@@ -149,3 +151,7 @@ DRIFT sits between Local traversal and Global synthesis: it uses the shared Neo4
 - **Cost.** DRIFT, PPR and Hybrid reuse the common indexes. Across 18 answers DRIFT cost an estimated $0.014320, Local $0.006738 and Hybrid $0.010748. Adding one document took 6.538 s and $0.00037946 through the Local-ready phase, and 14.965 s and $0.00105366 with community refresh.
 
 [Part 6 measurements and reproduction](evaluation/baseline_answers.md#part-6--modern-graphrag) · [DRIFT and PageRank architecture](evaluation/rag_graphrag_architecture.md#drift-retrieves-details-after-a-community-level-orientation)
+
+## Final project · v1.0
+
+The [final project report](evaluation/final_report.md) summarizes the retrieval spectrum, measured gains and regressions, and operating costs. Evaluation's **DRIFT · exploration off** control and the CLI's `drift-off` mode use a single Local search with the same grounded answer generator. [Ablation results and command](evaluation/baseline_answers.md#drift-exploration-ablation)

@@ -12,7 +12,7 @@ GlobalControl = Literal["global-static", "global-dynamic", "global-hierarchical"
 GLOBAL_CONTROLS: dict[GlobalControl, GlobalSelection] = {
     "global-static": "static", "global-dynamic": "dynamic", "global-hierarchical": "hierarchical",
 }
-EvaluationMode = SearchMode | GlobalControl | Literal["pure-local", "standard-rerank", "auto-cost", "hybrid"]
+EvaluationMode = SearchMode | GlobalControl | Literal["pure-local", "standard-rerank", "auto-cost", "hybrid", "drift-off"]
 EvidenceStatus = Literal["complete", "partial", "missing", "insufficient", "error"]
 
 
@@ -107,6 +107,7 @@ class DriftStep(TypedDict):
 
 
 class DriftRetrieval(TypedDict):
+    exploration: bool
     reports_selected: int
     selection_calls: int
     primer_calls: int

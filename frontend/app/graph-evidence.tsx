@@ -45,7 +45,8 @@ export function ModernSearchDetails({ result }: { result: SearchDetails }) {
   return <>
     {drift && <details className="evaluation-subsection">
       <summary>DRIFT exploration</summary>
-      <p className="muted">{drift.reports_selected} reports admitted to the primer · {drift.context_tokens} final context tokens</p>
+      <p className="muted">Exploration {drift.exploration === false ? "off" : "on"} · {drift.context_tokens} final context tokens
+        {drift.exploration !== false && <> · {drift.reports_selected} reports admitted to the primer</>}</p>
       <p className="muted">Application calls · Selector {drift.selection_calls} · Primer {drift.primer_calls} ·
         Refinement {drift.refinement_calls} · Final {drift.final_calls}</p>
       <ol>{drift.steps.map(step => <li key={step.question}>

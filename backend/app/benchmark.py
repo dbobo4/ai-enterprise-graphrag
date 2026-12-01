@@ -1392,7 +1392,7 @@ def cli():
     parser.add_argument("--token-budget", type=int)
     parser.add_argument("--archive", type=Path, help="Seed extraction archive for the measured graph profile")
     parser.add_argument("--answers", type=Path, help="Import matching measured Standard and Local answers into Part 4")
-    parser.add_argument("--modes", nargs="+", choices=(*PART6_MODES, *GLOBAL_CONTROLS, "ppr", "hybrid", "pure-local", "multi-step", "standard-rerank", "auto", "auto-cost"))
+    parser.add_argument("--modes", nargs="+", choices=(*PART6_MODES, *GLOBAL_CONTROLS, "ppr", "hybrid", "drift-off", "pure-local", "multi-step", "standard-rerank", "auto", "auto-cost"))
     parser.add_argument("--limit", type=int, help="Process only the first N questions for a Golden Set smoke test")
     parser.add_argument("--search-only", action="store_true", help="Save Golden Set answers and context before running the judges")
     parser.add_argument("--export-experiment", action="store_true", help="Replay a completed local Golden Set run in Langfuse")

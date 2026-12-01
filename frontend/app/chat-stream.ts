@@ -11,6 +11,7 @@ export type Retrieval = {
 export type GraphEvidence = { subgraph?: Subgraph; retrieval?: Retrieval };
 export type TokenUsage = { input_tokens: number; output_tokens: number; total_tokens: number };
 export type DriftRetrieval = {
+  exploration?: boolean;
   reports_selected: number; selection_calls: number; primer_calls: number; refinement_calls: number; final_calls: number;
   steps: { question: string; quote: string; reference: string; vector_fallback: boolean }[];
   stop_reason: string; context_tokens: number;

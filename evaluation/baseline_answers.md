@@ -1,5 +1,50 @@
 # HelioWorks retrieval and extraction results
 
+## Final project controls
+
+### Three zero-score diagnoses
+
+These are three tied minima among the four main Part 6 modes. Each finding uses the saved answer, its generator context and original source documents.
+
+- **Q02 · Local + fallback.** The expected facts are 30 days of initial third-party access and a renewal request five days before expiry. The access policy contains both. The saved answer explicitly used Standard fallback and its four final excerpts came from NovaCloud, Beacon and Atlas. The answer said the information was missing, with Correctness 0 and Source Recall 0. The final loss was in fallback retrieval before generation. The saved row does not preserve the first Local attempt's context. Hybrid later cited the policy for both limits. [Access policy](../data/seed/policies/access.md)
+- **Q14 · DRIFT.** Finance closes the allocation pack on the fourth working day. The selector admitted no reports, and DRIFT searched the original question once. It found the invoice email, but kept only the date, sender and subject in the 22-block generator context. It abstained with Correctness 0 despite Source Recall 1. The deadline was lost while choosing evidence excerpts before generation. The saved row does not distinguish an absent Local proof from exclusion during context selection. [Invoice allocation](../data/seed/emails/invoice-allocation.md)
+- **Q11 · Global dynamic.** Atlas restored routing and replayed the queue with duplicate checks. Bridge checked request IDs and status before bounded retries or supervised appointments. The selector chose two of 33 reports. Both Maps returned no positive content, leaving an empty context, no Reduce call and an abstention scored 0. This locates the failure before Reduce. The checkpoint lacks selected report IDs and raw Map outputs, so selection and Map relevance cannot be separated further. [Atlas incident](../data/seed/incidents/atlas.md) · [Bridge incident](../data/seed/incidents/bridge.md)
+
+### Matched improvement controls
+
+The earlier complete 18-question comparisons independently measured [Pure Local versus Local with Standard fallback](#final-comparison-and-controls) and [static versus simple dynamic report selection](#source-passages-and-global-selectors). These are separate from the Part 6 main results below.
+
+### DRIFT exploration ablation
+
+The [registered hypothesis](final_report.md#extra-capability-and-ablation) was written before measurement. ON reuses Q02, Q05 and Q09 from Part 6. The current ON implementation was checked against the original prompts, evidence behavior and index and model settings. OFF was measured once for each question. This is a targeted sample from the known Golden Set. It tests disabling report orientation and adaptive follow-ups together.
+
+| Question | State | Correctness | Source Recall | Faithfulness | Answer status | LLM / embedding / vector / Neo4j calls | Seconds | App USD | Judge USD |
+|---|---|---:|---:|---:|---|---:|---:|---:|---:|
+| Q02 · lookup | ON | .000 | .000 | 1.000 | Abstained | 4 / 1 / 1 / 7 | 8.59 | .00046395 | .00418560 |
+| Q02 · lookup | OFF | .000 | .000 | 1.000 | Abstained | 1 / 1 / 1 / 6 | 3.41 | .00014703 | .00410463 |
+| Q05 · multi-hop | ON | .500 | 1.000 | .800 | Answered | 4 / 1 / 1 / 7 | 19.78 | .00061024 | .00556920 |
+| Q05 · multi-hop | OFF | .900 | 1.000 | 1.000 | Answered | 1 / 1 / 1 / 6 | 3.36 | .00022988 | .00570303 |
+| Q09 · synthesis | ON | .600 | .667 | 1.000 | Partial answer | 4 / 1 / 1 / 7 | 13.04 | .00108527 | .00975638 |
+| Q09 · synthesis | OFF | .000 | .667 | 1.000 | Abstained | 1 / 1 / 1 / 6 | 1.86 | .00026756 | .00851105 |
+
+ON averaged .367 Correctness versus .300 OFF, at .556 Source Recall each. OFF reduced application LLM calls from 12 to 3 and estimated application cost from $0.00215945 to $0.00064447. Judge cost was $0.01951118 ON and $0.01831870 OFF, with 96 judge calls in each run. Each mode used three embeddings and three vector searches. OFF recorded zero selectors, primers and refinements. Q02 abstained in both conditions. OFF resolved the HR chain more directly in Q05. ON at least produced a partial answer in Q09, though it confused operational reconciliation with invoice allocation. The contrast supports the narrow hypothesis on these three cases. Answer times are descriptive because the runs had different schedules and cache states.
+
+The [historical Part 6 source revision](https://github.com/dbobo4/ai-enterprise-graphrag/tree/24379d3cee052efbd976f9698730145935ad31b5) and its archived ON checkpoint retain the original fingerprint. The fresh OFF checkpoint records the subset's own question hash, a shared production graph snapshot and the new code fingerprint. Both conditions used the same answer and judge settings.
+
+To reproduce OFF, save unchanged Q02, Q05 and Q09 from [the Golden Set](questions.json) as a JSON list in `evaluation/results/v1-drift-ablation/questions.json`, then use the existing benchmark. Use a separate output directory for a fresh run.
+
+```powershell
+docker compose exec -T backend python -m app.benchmark modern --questions /app/evaluation/results/v1-drift-ablation/questions.json --output /app/evaluation/results/v1-drift-ablation --modes drift-off --workers 2
+```
+
+### Clean start
+
+The final build was started on the same machine in a separate Compose project with distinct loopback ports, empty Neo4j, Qdrant and cache volumes, and empty upload and result directories. It used the repository seed and question files and a local OpenAI key. Starting from the README workflow, vector indexing embedded 170 chunks in 5.05 s. The extraction and graph publish took 255.86 s for 74 chunks, 69 entities and 35 relationships. Community indexing produced 41 reports in 28.89 s. This fresh graph is separate from the Part 6 snapshots.
+
+Chat, Evaluation and API documentation served HTTP 200. Standard, Local, Global, DRIFT and Auto produced 4, 12, 1, 3 and 4 citations respectively, and Auto chose Standard. The one-question Standard Evaluation used Q01 and scored 1.000 Correctness. It made one application model call, one embedding call and 17 judge calls, estimated at $0.00006888 and $0.00187520 for application and judge.
+
+The cold build recorded 74 extraction calls and 41 report calls. The embedding path used three vector batches and one entity batch. Recorded extraction and report tokens plus locally counted embedding inputs give a full-rate index estimate of $0.02634156. Provider cache breakdown and exact costs for the five interactive smoke probes are unavailable. The ignored `evaluation/results/v1-clean-start/` records the successful run and the usage breakdown. The test resources were removed after preserving the results.
+
 ## Part 6 · Modern GraphRAG
 
 The comparison uses the unchanged 18-question Golden Set `218b5041f62c2d34388525b52f63625ec95b1aedb8bdcf0a73f29e5c811322f0` and Schema graph `64e1993a8844bfed2fb34a8edb8f08612752a69f52c3f70ae964eca9615ac7a2`. The hypotheses and hybrid selection criteria were recorded in the README before implementation. The evaluation uses GPT-6 Luna for generation and judging, and text-embedding-3-small. Estimated prices as checked on 2026-12-01 are $0.10 ordinary input, $0.01 cache read, $0.125 cache write and $0.50 output per million GPT-6 Luna tokens, plus $0.02 per million embedding tokens. [Chat pricing](https://developers.openai.com/api/docs/models/gpt-6-luna) · [Embedding pricing](https://developers.openai.com/api/docs/models/text-embedding-3-small)
