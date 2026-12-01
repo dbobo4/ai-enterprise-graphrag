@@ -44,8 +44,6 @@ button:not(:disabled) { cursor: pointer; }
 .evaluation-actions { display: flex; gap: 12px; flex-wrap: wrap; }
 .evaluation-count { display: block; margin-top: 4px; line-height: 1.4; }
 small.evaluation-count { color: #64748b; }
-.evaluation-metrics { margin-top: 8px; }
-.evaluation-metrics li { margin-bottom: 8px; }
 .used-graph { margin-top: 16px; }
 .used-graph summary { cursor: pointer; font-weight: 600; }
 .used-graph ul { list-style: none; padding: 0; }
@@ -68,11 +66,48 @@ small.evaluation-count { color: #64748b; }
   margin: 0; padding: 12px; text-align: left; }
 .evaluation-tile:hover, .evaluation-tile:focus-visible { background: #edf2fb; border-color: #244b98; }
 .evaluation-tile small { color: #64748b; font-weight: normal; }
-.evaluation-dialog { width: min(760px, calc(100vw - 28px)); max-height: 88vh; overflow-y: auto;
-  padding: clamp(16px, 4vw, 28px); border: 1px solid #dfe5ee; border-radius: 12px; color: #172033; overflow-wrap: anywhere; }
+.evaluation-dialog { --dialog-padding: clamp(16px, 4vw, 28px);
+  width: min(860px, calc(100vw - 28px)); max-height: 88dvh; overflow-y: auto;
+  padding: var(--dialog-padding); border: 1px solid #dfe5ee; border-radius: 12px; color: #172033; overflow-wrap: anywhere; }
 .evaluation-dialog::backdrop { background: #17203388; }
-.evaluation-dialog select { max-width: 100%; }
+.evaluation-dialog-heading { position: sticky; top: 0; z-index: 1; padding-bottom: 6px; background: white;
+  box-shadow: 0 calc(-1 * var(--dialog-padding)) white; }
+.evaluation-mode { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-top: 12px; }
+.evaluation-mode select { max-width: 100%; margin: 0; }
+.evaluation-answers h3 { margin: 16px 0 4px; font-size: 15px; }
+.evaluation-answers p { margin: 0 0 12px; line-height: 1.6; }
+.evaluation-answers .evaluation-answer { max-width: 76ch; }
 .evaluation-key-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
 .evaluation-key-metrics div { padding: 10px; border-radius: 8px; background: #f5f7fb; }
 .evaluation-key-metrics dt { font-size: 13px; color: #64748b; }
 .evaluation-key-metrics dd { margin: 5px 0 0; font-weight: 600; }
+.evaluation-metric-description { margin: 8px 0; font-size: 14px; }
+.evaluation-metric-guide { margin: 8px 0; font-size: 14px; }
+.evaluation-metric-guide summary, .evaluation-subsection summary { color: #244b98; cursor: pointer; }
+.evaluation-metric-guide dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 12px 24px; padding: 14px; background: #f5f7fb; border-radius: 8px; line-height: 1.5; }
+.evaluation-metric-guide dt, .evaluation-judge-reasons dt { font-weight: 600; }
+.evaluation-metric-guide dd, .evaluation-judge-reasons dd { margin: 4px 0 0; }
+.evaluation-metric-guide small { display: block; color: #64748b; }
+.evaluation-section { border-top: 1px solid #dfe5ee; }
+.evaluation-section > summary { padding: 12px 0; cursor: pointer; font-weight: 600; }
+.evaluation-section[open] { padding-bottom: 12px; }
+.evaluation-section h4 { margin: 14px 0 6px; font-size: 14px; }
+.evaluation-section ul { padding-left: 20px; }
+.evaluation-section .used-graph ul { padding: 0; }
+.evaluation-detail-table { font-size: 14px; }
+.evaluation-detail-table th, .evaluation-detail-table td { padding: 8px; vertical-align: top; }
+.evaluation-detail-table thead { background: #f5f7fb; }
+.evaluation-detail-table th .evaluation-count { font-weight: normal; }
+.evaluation-score-table { overflow-wrap: normal; }
+.evaluation-score-table :is(th, td):nth-child(2) { width: 32%; }
+.evaluation-score-table td:last-child { font-variant-numeric: tabular-nums; }
+.evaluation-subsection { margin-top: 12px; font-size: 14px; }
+.evaluation-judge-reasons div + div { margin-top: 12px; }
+.evaluation-judge-reasons dd { white-space: pre-wrap; line-height: 1.5; }
+.evaluation-usage { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: 16px; }
+.evaluation-global-call { display: inline-block; margin-right: 12px; }
+@media (max-width: 600px) {
+  .evaluation-usage { grid-template-columns: minmax(0, 1fr); }
+  .evaluation-detail-table th, .evaluation-detail-table td { padding: 6px; }
+}

@@ -4,13 +4,25 @@ import { useEffect, useRef, useState } from "react";
 import { readEventStream } from "../chat-stream";
 import {
   additionalModes, experimentalModes, canDownloadReport, comparisonModes, coverage, dollars, evaluationNames, evaluationReport, evaluationSummaries,
-  evidenceStatus, generationMetrics, globalSummary, metricMean, metricScore, retrievalMetrics, routeDetails,
-  routingSummary, seconds, supplementaryModes, tokenPair, tokens, work,
+  evidenceStatus, generationMetrics, metricMean, metricScore, retrievalMetrics, retrievedDocuments, routeDetails,
+  routingSummary, scoreLabel, seconds, supplementaryModes, tokenPair, tokens, totalApiCost, work,
   type Evaluation, type EvaluationMode, type EvaluationSummary, type Evaluations, type GoldenSet, type Question, type Result,
 } from "../evaluation-report";
 import { SourceList, UsedGraph } from "../graph-evidence";
 
 const categories: Record<string, string> = { Overall: "Overall", local: "Fact lookup", "multi-hop": "Multi-hop", global: "Global synthesis" };
+
+const metricGroups = {
+  Retrieval: {
+    description: "Measures how well the system finds the information needed to answer the question.",
+    metrics: retrievalMetrics,
+  },
+  Generation: {
+    description: "Measures how well the model uses the available context to answer the question.",
+    metrics: generationMetrics,
+  },
+};
+type MetricGroup = keyof typeof metricGroups;
 
 type Progress = { title: string; system: EvaluationMode; total: number; completed: number;
   modeTotal: number; modeCompleted: number; failed: number };
@@ -175,8 +187,8 @@ export default function Evaluate() {
             {Object.entries(categories).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </select>
           {summaries.length ? <>
-            <MetricTable title="Retrieval" labels={retrievalMetrics} rows={summaries} />
-            <MetricTable title="Generation" labels={generationMetrics} rows={summaries} />
+            <MetricTable group="Retrieval" rows={summaries} />
+            <MetricTable group="Generation" rows={summaries} />
             <h3>Performance</h3>
             <div className="evaluation-table"><table>
               <thead><tr><th scope="col">Mode</th><th scope="col">Finished</th><th scope="col">Avg. answer time</th>
@@ -215,39 +227,50 @@ export default function Evaluate() {
       </section>
       <dialog className="evaluation-dialog" ref={dialog} onClose={() => setSelectedQuestion(null)}
         aria-labelledby="evaluation-question-title">
-        <div className="evaluation-progress-heading">
+        <div className="evaluation-progress-heading evaluation-dialog-heading">
           <h2 id="evaluation-question-title">{selectedQuestion?.id} · {selectedQuestion && categories[selectedQuestion.type]}</h2>
           <button className="secondary-button" autoFocus onClick={() => dialog.current?.close()}>Close</button>
         </div>
         {selectedQuestion && <>
-          <h3>{selectedQuestion.question}</h3>
-          <p className="evaluation-answer"><strong>Expected answer</strong><br />{selectedQuestion.expected_answer}</p>
-          <p className="muted">Expected sources · {selectedQuestion.required_sources.join(", ")}</p>
-          {availableModes.length > 0 ? <>
+          {availableModes.length > 0 && <div className="evaluation-mode">
             <label htmlFor="question-mode">Search mode</label>
             <select id="question-mode" value={selectedMode} onChange={event => setSelectedMode(event.target.value as EvaluationMode)}>
               {availableModes.map(mode => <option key={mode} value={mode}>{evaluationNames[mode]}</option>)}
             </select>
-            <QuestionAnswer result={evaluations[selectedMode]?.results.find(result => result.id === selectedQuestion.id)} mode={selectedMode} />
-          </> : <p className="muted">Run an evaluation to see answers and scores.</p>}
+          </div>}
+          <div className="evaluation-answers">
+            <h3>Question</h3>
+            <p>{selectedQuestion.question}</p>
+            <h3>Expected answer</h3>
+            <p className="evaluation-answer">{selectedQuestion.expected_answer}</p>
+          </div>
+          <QuestionAnswer result={evaluations[selectedMode]?.results.find(result => result.id === selectedQuestion.id)}
+            question={selectedQuestion} mode={selectedMode} />
         </>}
       </dialog>
     </main>
   );
 }
 
-function MetricTable({ title, labels, rows }: {
-  title: string; labels: Record<string, string>; rows: EvaluationSummary[];
-}) {
+function MetricTable({ group, rows }: { group: MetricGroup; rows: EvaluationSummary[] }) {
+  const { description, metrics } = metricGroups[group];
   return <>
-    <h3>{title}</h3>
+    <h3>{group}</h3>
+    <p className="muted evaluation-metric-description">{description}</p>
+    <details className="evaluation-metric-guide">
+      <summary>{group} metric guide</summary>
+      <dl>{Object.values(metrics).map(metric => <div key={metric.label}>
+        <dt>{metric.label}</dt>
+        <dd>{metric.description} <small>{metric.method}</small></dd>
+      </div>)}</dl>
+    </details>
     <div className="evaluation-table"><table>
       <thead><tr><th scope="col">Mode</th>
-        {Object.entries(labels).map(([key, label]) => <th key={key} scope="col">{label}</th>)}
+        {Object.entries(metrics).map(([key, metric]) => <th key={key} scope="col">{metric.label}</th>)}
       </tr></thead>
       <tbody>{rows.map(({ mode, summary }) => <tr key={mode}>
         <th scope="row">{evaluationNames[mode]}</th>
-        {Object.keys(labels).map(key => {
+        {Object.keys(metrics).map(key => {
           const metric = metricMean(summary, key);
           return <td key={key}>{coverage(metric.mean)}<small className="evaluation-count">{metric.measured} / {summary.total}</small></td>;
         })}
@@ -256,53 +279,150 @@ function MetricTable({ title, labels, rows }: {
   </>;
 }
 
-function QuestionMetrics({ result }: { result: Result }) {
-  return <details className="optional-comparison">
-    <summary>Metrics and judge reasons</summary>
-    {([["Retrieval", retrievalMetrics], ["Generation", generationMetrics]] as const).map(([title, labels]) => <div key={title}>
-      <h4>{title}</h4>
-      <ul className="evaluation-metrics">{Object.entries(labels).map(([key, label]) => {
-        const metric = metricScore(result, key);
-        return <li key={key}>
-          <strong>{label}</strong> · {coverage(metric.score)}
-          {metric.reason && <span className="muted evaluation-count">{metric.reason}</span>}
-          {metric.error && <span className="evaluation-error evaluation-count">{metric.error}</span>}
-        </li>;
-      })}</ul>
-    </div>)}
-    <p className="muted">Judge · {result.judge_calls ?? "—"} calls · {seconds(result.judge_seconds)}
-      {" · "}{tokenPair(result.judge_token_usage)} input/output · estimated {dollars(result.judge_cost_usd)}</p>
+function QuestionMetrics({ result, mode, group }: { result: Result; mode: EvaluationMode; group: MetricGroup }) {
+  const { description, metrics } = metricGroups[group];
+  const reasons = [];
+  for (const [key, { label }] of Object.entries(metrics)) {
+    const { reason, error } = metricScore(result, key);
+    if (reason || error) reasons.push(<div key={key}>
+      <dt>{label}</dt>
+      {reason && <dd>{reason}</dd>}
+      {error && <dd className="evaluation-error">{error}</dd>}
+    </div>);
+  }
+  return <details className="evaluation-section">
+    <summary>{group} metrics</summary>
+    <p className="muted evaluation-metric-description">{description}</p>
+    <div className="evaluation-table evaluation-detail-table evaluation-score-table"><table>
+      <thead><tr><th scope="col">Metric</th><th scope="col">Method</th><th scope="col">Score</th></tr></thead>
+      <tbody>{Object.entries(metrics).map(([key, metric]) => <tr key={key}>
+        <th scope="row">{metric.label}<small className="evaluation-count">{metric.description}</small></th>
+        <td>{metric.method}</td><td>{scoreLabel(result, key, mode)}</td>
+      </tr>)}</tbody>
+    </table></div>
+    {reasons.length > 0 && <details className="evaluation-subsection">
+      <summary>Detailed judge reasons</summary>
+      <dl className="evaluation-judge-reasons">{reasons}</dl>
+    </details>}
   </details>;
 }
 
-function QuestionAnswer({ result: item, mode }: { result?: Result; mode: EvaluationMode }) {
-  if (!item) return <p className="muted">No evaluation results for this mode.</p>;
-  const route = routeDetails(item);
+function QuestionSources({ result, expected }: { result?: Result; expected: string[] }) {
+  const documents = result ? retrievedDocuments(result) : null;
+  const required = Array.from(new Set(expected));
+  const found = required.filter(name => documents?.has(name)).length;
+  const citations = result?.cited_references;
+  return <details className="evaluation-section">
+    <summary>Sources and evidence</summary>
+    <h4>Expected documents</h4>
+    {required.length > 0 ? <>
+      <p className="muted">Expected documents retrieved: {documents ? `${found} / ${required.length}` : "Not measured"}</p>
+      <div className="evaluation-table evaluation-detail-table"><table>
+        <thead><tr><th scope="col">Document</th><th scope="col">Status</th></tr></thead>
+        <tbody>{required.map(name => <tr key={name}>
+          <th scope="row">{name}</th>
+          <td>{documents ? documents.has(name) ? "Found" : "Missing" : "Not measured"}</td>
+        </tr>)}</tbody>
+      </table></div>
+    </> : <p className="muted">None specified.</p>}
+    <h4>Retrieved documents</h4>
+    {documents?.size ? <div className="evaluation-table evaluation-detail-table"><table>
+      <thead><tr><th scope="col">Document</th><th scope="col">Returned chunks</th></tr></thead>
+      <tbody>{Array.from(documents, ([name, chunks]) => <tr key={name}>
+        <th scope="row">{name}</th><td>{Array.from(chunks, chunk => `#${chunk}`).join(", ") || "—"}</td>
+      </tr>)}</tbody>
+    </table></div> : <p className="muted">{documents ? "None" : "Not measured"}</p>}
+    <h4>Answer citations</h4>
+    {citations?.length ? <ul>{citations.map(reference => <li key={reference}>{reference}</li>)}</ul>
+      : <p className="muted">{citations ? "None" : "Not measured"}</p>}
+    {result && result.sources.length > 0 && <details className="evaluation-subsection">
+      <summary>Source excerpts</summary>
+      <p className="muted">Short previews of the returned sources.</p>
+      <SourceList sources={result.sources} />
+    </details>}
+    <UsedGraph subgraph={result?.subgraph} retrieval={result?.retrieval} />
+  </details>;
+}
+
+function QuestionPerformance({ result }: { result: Result }) {
+  const global = result.global_retrieval;
+  const totalCost = totalApiCost(result);
+  const operations = [
+    ["Query embedding", result.embedding_calls], ["Vector search", result.calls?.vector_searches],
+    ["Graph query", result.calls?.graph_queries], ["Application LLM", result.calls?.llm],
+    ["DeepEval judge", result.judge_calls],
+  ];
+  const globalCalls = [["Selector", global?.selection_calls], ["Map", global?.map_calls], ["Reduce", global?.reduce_calls]];
+  const usage = [
+    ["Input tokens", result.token_usage?.input_tokens, result.judge_token_usage?.input_tokens],
+    ["Output tokens", result.token_usage?.output_tokens, result.judge_token_usage?.output_tokens],
+    ["Total model tokens", result.token_usage?.total_tokens, result.judge_token_usage?.total_tokens],
+    ["Time", seconds(result.response_time_seconds), seconds(result.judge_seconds)],
+    ["Estimated API cost", dollars(result.cost_usd), dollars(result.judge_cost_usd)],
+  ];
+  return <details className="evaluation-section">
+    <summary>Performance and cost</summary>
+    <div className="evaluation-usage">
+      <div className="evaluation-table evaluation-detail-table"><table>
+        <thead><tr><th scope="col">Operation</th><th scope="col">Calls</th></tr></thead>
+        <tbody>{operations.map(([label, count]) => <tr key={label}>
+          <th scope="row">{label}</th><td>{count ?? "—"}</td>
+        </tr>)}</tbody>
+      </table></div>
+      <div className="evaluation-table evaluation-detail-table"><table>
+        <thead><tr><th scope="col">Usage</th><th scope="col">Application</th><th scope="col">DeepEval judge</th></tr></thead>
+        <tbody>{usage.map(([label, application, judge]) => <tr key={label}>
+          <th scope="row">{label}</th><td>{application ?? "—"}</td><td>{judge ?? "—"}</td>
+        </tr>)}</tbody>
+      </table></div>
+    </div>
+    <p className="muted">Embedding usage: {result.embedding_tokens == null ? "—" : `${result.embedding_tokens} tokens`}</p>
+    <p><strong>Total estimated API cost</strong> · {totalCost == null ? "Unavailable" : dollars(totalCost)}</p>
+    {global && <>
+      <h4>Global report processing</h4>
+      <p className="muted">
+        {global.selection && <>Selection: {global.selection} · </>}
+        Reports available: {global.reports_available} · {global.reports_considered != null && <>Considered by selector: {global.reports_considered} · </>}
+        Selected: {global.reports_selected}
+      </p>
+      <p className="muted">
+        {globalCalls.map(([label, count]) => count != null && <span className="evaluation-global-call" key={label}>{label}: {count}</span>)}
+        Useful parts: {global.positive_answers} · Used in Reduce: {global.used_answers} · Context: {global.context_tokens} tokens
+      </p>
+      {globalCalls.some(([, count]) => count != null) && <p className="muted">Selector, Map, and Reduce calls are included in Application LLM.</p>}
+    </>}
+    {result.routing && <p className="muted">Routing: {result.routing.calls} of the application model calls · {seconds(result.routing.seconds)}
+      {result.routing.usage && <> · {tokens(result.routing.usage)}</>}</p>}
+    {(result.rerank_seconds != null || result.rerank_load_seconds != null) && <p className="muted">
+      Reranking: {seconds(result.rerank_seconds)} · Model load: {seconds(result.rerank_load_seconds)}
+    </p>}
+    {result.measurement_source && result.measurement_source !== "fresh" && <p className="muted">Measurement source · {result.measurement_source}</p>}
+  </details>;
+}
+
+function QuestionAnswer({ result, question, mode }: { result?: Result; question: Question; mode: EvaluationMode }) {
+  const route = result && routeDetails({ routed_mode: result.routed_mode, fallback: result.fallback, acceptable_modes: result.acceptable_modes });
   return <>
-    {item.error && <p className="evaluation-error" role="alert">{item.error}</p>}
-    <p className="evaluation-answer">{item.answer ?? "No answer was returned."}</p>
-    <dl className="evaluation-key-metrics">
-      <div><dt>Answer Correctness</dt><dd>{coverage(metricScore(item, "answer_correctness").score)}</dd></div>
-      <div><dt>Faithfulness</dt><dd>{coverage(metricScore(item, "faithfulness").score)}</dd></div>
-      <div><dt>Source Recall</dt><dd>{coverage(item.source_coverage)}</dd></div>
-      <div><dt>Response time</dt><dd>{seconds(item.response_time_seconds)}</dd></div>
-    </dl>
-    {route && <p className="muted">{route}</p>}
-    {item.metrics && <QuestionMetrics result={item} />}
-    <details className="optional-comparison">
-      <summary>Sources and search performance</summary>
-      <p className="muted">{evidenceStatus(item.status, item.routed_mode ?? mode)} · {work(item.calls)} · {dollars(item.cost_usd)}</p>
-      {item.token_usage && <p className="muted">{tokens(item.token_usage)}</p>}
-      {item.embedding_calls != null && <p className="muted">{item.embedding_calls} embedding calls · {item.embedding_tokens ?? "—"} tokens</p>}
-      {item.rerank_seconds != null && <p className="muted">Reranking {seconds(item.rerank_seconds)}
-        {item.rerank_load_seconds != null && <> · Model load {seconds(item.rerank_load_seconds)}</>}</p>}
-      {item.global_retrieval && <p className="muted">{globalSummary(item.global_retrieval)}</p>}
-      {item.note && <p className="muted">{item.note}</p>}
-      {item.measurement_source && item.measurement_source !== "fresh" && <p className="muted">Measurement source · {item.measurement_source}</p>}
-      <UsedGraph subgraph={item.subgraph} retrieval={item.retrieval} />
-      {item.retrieved_sources && <p className="muted">Retrieved documents · {item.retrieved_sources.join(", ") || "none"}</p>}
-      {item.cited_references && <p className="muted">Answer citations · {item.cited_references.join(", ") || "none"}</p>}
-      {item.sources.length ? <SourceList sources={item.sources} /> : <p className="muted">No sources were returned.</p>}
-    </details>
+    <div className="evaluation-answers">
+      <h3>Generated answer</h3>
+      {route && <p className="muted">{route}</p>}
+      <p className="evaluation-answer">{result?.answer ?? (result ? "No answer was returned." : "No evaluation result yet.")}</p>
+      {result?.error && <p className="evaluation-error" role="alert">{result.error}</p>}
+      {result && !result.error && (result.status !== "complete" || result.note) && <p className="muted">
+        {result.note || evidenceStatus(result.status, result.routed_mode ?? mode)}
+      </p>}
+    </div>
+    {result && <>
+      <dl className="evaluation-key-metrics">
+        <div><dt>{generationMetrics.answer_correctness.label}</dt><dd>{scoreLabel(result, "answer_correctness", mode)}</dd></div>
+        <div><dt>{generationMetrics.faithfulness.label}</dt><dd>{scoreLabel(result, "faithfulness", mode)}</dd></div>
+        <div><dt>{retrievalMetrics.source_recall.label}</dt><dd>{scoreLabel(result, "source_recall", mode)}</dd></div>
+        <div><dt>Response time</dt><dd>{seconds(result.response_time_seconds)}</dd></div>
+      </dl>
+      <QuestionMetrics result={result} mode={mode} group="Retrieval" />
+      <QuestionMetrics result={result} mode={mode} group="Generation" />
+    </>}
+    <QuestionSources result={result} expected={result?.required_sources ?? question.required_sources} />
+    {result && <QuestionPerformance result={result} />}
   </>;
 }

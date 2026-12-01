@@ -1,8 +1,8 @@
 // Offline formatter fixtures only. They are never saved as benchmark results.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canDownloadReport, comparisonModes, evaluationReport, metricMean, metricScore, routingSummary, searchModes,
-  supplementaryModes } from "../app/evaluation-report.ts";
+import { canDownloadReport, comparisonModes, evaluationReport, evidenceStatus, metricMean, metricScore, retrievedDocuments,
+  routingSummary, scoreLabel, searchModes, supplementaryModes, totalApiCost } from "../app/evaluation-report.ts";
 
 function summarize(results) {
   let successful = 0, coverage = 0, seconds = 0, incomplete = 0;
@@ -221,6 +221,8 @@ test("Only compatible measured runs contribute scores, provenance and costs", ()
   const report = evaluationReport(runs);
   assert.match(report, /Golden Set SHA-256 `golden-set-hash`/);
   assert.match(report, /## Retrieval metrics.*## Generation metrics.*## Performance/s);
+  assert.match(report, /\| Mode \| Category \| Source Recall \| Contextual Recall/);
+  assert.match(report, /\| Mode \| Category \| Faithfulness \| Answer Relevancy \| Answer Correctness/);
   assert.match(report, /0\.0% \(1\/2\)/);
   assert.match(report, /— \(0\/2\)/);
   assert.match(report, /\$0\.000123/);
@@ -244,4 +246,53 @@ test("Only compatible measured runs contribute scores, provenance and costs", ()
   runs["global-graph"].golden_set = runs.standard.golden_set;
   runs["global-graph"].settings = { judge_model: "other-judge", model: "answer" };
   assert.equal(canDownloadReport(runs), false);
+});
+
+test("question scores distinguish zero, failed, unmeasured and inapplicable metrics", () => {
+  const result = fixtures().standard.results[0];
+  result.metrics = {
+    answer_correctness: { score: 0 },
+    faithfulness: { score: null, error: "Judge failed." },
+    mrr: { score: null },
+  };
+  assert.equal(scoreLabel(result, "answer_correctness", "standard"), "0.0%");
+  assert.equal(scoreLabel(result, "faithfulness", "standard"), "Failed");
+  assert.equal(scoreLabel(result, "contextual_recall", "standard"), "Not measured");
+  assert.equal(scoreLabel(result, "mrr", "standard"), "Not applicable");
+  assert.equal(scoreLabel(result, "ndcg", "multi-step"), "Not applicable");
+  assert.equal(scoreLabel(result, "source_faithfulness", "standard"), "Not applicable");
+  assert.equal(scoreLabel(result, "source_faithfulness", "global-hierarchical"), "Not measured");
+  assert.equal(scoreLabel(result, "source_faithfulness", "auto"), "Not measured");
+  assert.equal(evidenceStatus("insufficient", "global-dynamic"), "Insufficient report evidence");
+  result.routed_mode = "global-graph";
+  assert.equal(scoreLabel(result, "ndcg", "auto"), "Not applicable");
+  assert.equal(scoreLabel(result, "source_faithfulness", "auto-cost"), "Not measured");
+  result.routed_mode = "local-graph";
+  result.fallback = "standard";
+  assert.equal(scoreLabel(result, "source_faithfulness", "auto"), "Not applicable");
+  result.required_sources = [];
+  result.metrics.source_recall = { score: null };
+  assert.equal(scoreLabel(result, "source_recall", "standard"), "Not applicable");
+});
+
+test("retrieved documents preserve recorded order and only attach known returned chunks", () => {
+  const result = fixtures().standard.results[0];
+  const [source] = result.sources;
+  assert.deepEqual([...retrievedDocuments(result)], [[source.source, new Set([0])]]);
+  result.retrieved_sources = ["map-only.md", source.source, "map-only.md"];
+  result.sources = [source, { ...source, chunk: 4 }, source, { ...source, source: "returned-only.md" }];
+  result.cited_references = ["cited.md#1"];
+  assert.deepEqual([...retrievedDocuments(result)], [["map-only.md", new Set()], [source.source, new Set([0, 4])]]);
+  result.retrieved_sources = [];
+  assert.equal(retrievedDocuments(result).size, 0);
+  delete result.retrieved_sources;
+  result.source_coverage = null;
+  assert.equal(retrievedDocuments(result), null);
+});
+
+test("total estimated API cost sums measured application and judge costs once", () => {
+  assert.equal(totalApiCost({ cost_usd: 0.000074, judge_cost_usd: 0.001989, embedding_tokens: 49 }).toFixed(6), "0.002063");
+  assert.equal(totalApiCost({ cost_usd: 0, judge_cost_usd: 0 }), 0);
+  assert.equal(totalApiCost({ cost_usd: 0, judge_cost_usd: null }), null);
+  assert.equal(totalApiCost({ judge_cost_usd: 0.01 }), null);
 });

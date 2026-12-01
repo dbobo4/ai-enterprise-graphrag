@@ -16,13 +16,24 @@ export const evaluationNames: Record<EvaluationMode, string> = {
   "global-hierarchical": "Global · hierarchical",
 };
 
+const deterministic = "Deterministic (custom)";
+const judge = "DeepEval LLM Judge";
+
 export const retrievalMetrics = {
-  source_recall: "Source Recall", contextual_recall: "Contextual Recall", contextual_precision: "Contextual Precision",
-  contextual_relevancy: "Contextual Relevancy", mrr: "MRR@4", ndcg: "NDCG@4",
+  source_recall: { label: "Source Recall", description: "Fraction of expected documents retrieved.", method: deterministic },
+  contextual_recall: { label: "Contextual Recall", description: "How well the context supports the facts in the reference answer.", method: judge },
+  contextual_precision: { label: "Contextual Precision", description: "Whether relevant context is ranked before irrelevant context.", method: judge },
+  contextual_relevancy: { label: "Contextual Relevancy", description: "How much of the context is relevant to the question.", method: judge },
+  mrr: { label: "MRR@4", description: "Reciprocal rank of the first expected document within the top four distinct documents.", method: deterministic },
+  ndcg: { label: "NDCG@4", description: "Ranking quality of the top four distinct documents, giving more weight to expected documents near the top.", method: deterministic },
 };
 export const generationMetrics = {
-  faithfulness: "Faithfulness", answer_relevancy: "Answer Relevancy", answer_correctness: "Answer Correctness",
-  source_faithfulness: "Original Evidence Faithfulness",
+  faithfulness: { label: "Faithfulness", description: "Whether the answer is supported by the context supplied to the model.", method: judge },
+  answer_relevancy: { label: "Answer Relevancy", description: "How well the answer addresses the question.", method: judge },
+  answer_correctness: { label: "Answer Correctness", description: "Correctness and completeness against the reference answer and available evidence.",
+    method: "DeepEval GEval (custom rubric)" },
+  source_faithfulness: { label: "Original Evidence Faithfulness",
+    description: "Whether the Global answer is supported by the verified original evidence behind the reports used in Reduce.", method: judge },
 };
 type Metric = { score: number | null; reason?: string; error?: string };
 type MetricMean = { mean: number | null; measured: number };
@@ -99,8 +110,41 @@ export function metricScore(result: Result, key: string): Metric {
   return { score: key === "source_recall" ? result.source_coverage : null };
 }
 
+export function scoreLabel(result: Result, key: string, mode: EvaluationMode) {
+  const metric = metricScore(result, key);
+  if (metric.error) return "Failed";
+  if (metric.score != null) return coverage(metric.score);
+  const route = result.routed_mode ?? mode;
+  const global = route.startsWith("global-");
+  if (key === "source_recall" && !result.required_sources.length) return "Not applicable";
+  if (key === "source_faithfulness" && !global && route !== "auto" && route !== "auto-cost") {
+    return "Not applicable";
+  }
+  if ((key === "mrr" || key === "ndcg") && (global || route === "multi-step" || result.metrics?.[key])) {
+    return "Not applicable";
+  }
+  return "Not measured";
+}
+
+export function retrievedDocuments(result: Result) {
+  // Older runs computed coverage from returned sources when retrieval evidence was unavailable.
+  const names = result.retrieved_sources ?? (result.source_coverage == null ? null : result.sources.map(source => source.source));
+  if (names == null) return null;
+  const documents = new Map<string, Set<number>>();
+  for (const name of names) {
+    if (!documents.has(name)) documents.set(name, new Set());
+  }
+  for (const source of result.sources) documents.get(source.source)?.add(source.chunk);
+  return documents;
+}
+
+export function totalApiCost(result: Performance) {
+  if (result.cost_usd == null || result.judge_cost_usd == null) return null;
+  return result.cost_usd + result.judge_cost_usd;
+}
+
 export function evidenceStatus(status: string, mode?: EvaluationMode) {
-  if (status === "insufficient" && mode === "global-graph") return "Insufficient report evidence";
+  if (status === "insufficient" && mode?.startsWith("global-")) return "Insufficient report evidence";
   if (status === "insufficient" && (mode === "local-graph" || mode === "pure-local")) return "Insufficient graph evidence";
   return evidenceStatuses[status] ?? status;
 }
@@ -261,7 +305,7 @@ export function evaluationReport(evaluations: Evaluations): string {
   if (modes.some(mode => runs[mode]?.summary.metrics)) {
     const summaries = Array.from(evaluationSummaries(runs));
     for (const [title, group] of [["Retrieval metrics", retrievalMetrics], ["Generation metrics", generationMetrics]] as const) {
-      lines.push("", `## ${title}`, "", `| Mode | Category | ${Object.values(group).join(" | ")} |`,
+      lines.push("", `## ${title}`, "", `| Mode | Category | ${Object.values(group).map(metric => metric.label).join(" | ")} |`,
                  `|---|---|${Object.keys(group).map(() => "---:|").join("")}`);
       for (const { mode, category, summary } of summaries) {
         const values = Object.keys(group).map(key => {
@@ -319,7 +363,7 @@ export function evaluationReport(evaluations: Evaluations): string {
       if (item.metrics) {
         for (const group of [retrievalMetrics, generationMetrics]) {
           const labels = Object.entries(group);
-          const scores = labels.map(([key, label]) => `${label} ${coverage(metricScore(item, key).score)}`);
+          const scores = labels.map(([key, { label }]) => `${label} ${coverage(metricScore(item, key).score)}`);
           lines.push(scores.join(" · "), "");
         }
         lines.push(`Estimated search cost ${dollars(item.cost_usd)} · Judge ${item.judge_calls ?? "—"} calls, ${tokenPair(item.judge_token_usage)} input/output, ${seconds(item.judge_seconds)}, ${dollars(item.judge_cost_usd)}.`, "");
