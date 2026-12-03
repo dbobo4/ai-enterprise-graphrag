@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="456" viewBox="0 0 1120 456" role="img" aria-labelledby="title description">
+  <title id="title">HelioWorks · Final comparison</title>
+  <desc id="description">Answer Correctness and Source Recall for six modes over 18 questions per mode. Hybrid scored .756 and .926, the highest values. Local and PPR led the standalone modes on Correctness and Source Recall, respectively.</desc>
+  <rect x="1" y="1" width="1118" height="454" rx="22" fill="#f3f6fa" stroke="#d4dde9"/>
+  <g font-family="system-ui, -apple-system, Segoe UI, sans-serif" fill="#172337">
+    <text x="34" y="46" font-size="29" font-weight="700">HelioWorks · Final comparison</text>
+    <text x="34" y="73" font-size="16" fill="#465875">18 questions per mode · 108 answers in total</text>
+    <rect x="30" y="95" width="520" height="330" rx="14" fill="#ffffff" stroke="#d4dde9"/>
+    <text x="48" y="132" font-size="22" font-weight="700">Answer Correctness</text>
+    <path d="M 194 152 V 374" fill="none" stroke="#dce4ef"/>
+    <text x="194" y="399" text-anchor="middle" font-size="15" fill="#465875">0%</text>
+    <path d="M 264.25 152 V 374" fill="none" stroke="#dce4ef"/>
+    <text x="264.25" y="399" text-anchor="middle" font-size="15" fill="#465875">25%</text>
+    <path d="M 334.5 152 V 374" fill="none" stroke="#dce4ef"/>
+    <text x="334.5" y="399" text-anchor="middle" font-size="15" fill="#465875">50%</text>
+    <path d="M 404.75 152 V 374" fill="none" stroke="#dce4ef"/>
+    <text x="404.75" y="399" text-anchor="middle" font-size="15" fill="#465875">75%</text>
+    <path d="M 475 152 V 374" fill="none" stroke="#dce4ef"/>
+    <text x="475" y="399" text-anchor="middle" font-size="15" fill="#465875">100%</text>
+    <text x="48" y="179" font-size="15">Standard</text>
+    <rect x="194" y="163" width="170.29" height="22" rx="5" fill="#315caf"/>
+    <text x="533" y="179" text-anchor="end" font-size="16" font-weight="650">60.6%</text>
+    <text x="48" y="215" font-size="15">Local + fallback</text>
+    <rect x="194" y="199" width="188.83" height="22" rx="5" fill="#315caf"/>
+    <text x="533" y="215" text-anchor="end" font-size="16" font-weight="650">67.2%</text>
+    <text x="48" y="251" font-size="15">Global dynamic</text>
+    <rect x="194" y="235" width="173.38" height="22" rx="5" fill="#315caf"/>
+    <text x="533" y="251" text-anchor="end" font-size="16" font-weight="650">61.7%</text>
+    <text x="48" y="287" font-size="15">DRIFT</text>
+    <rect x="194" y="271" width="132.63" height="22" rx="5" fill="#315caf"/>
+    <text x="533" y="287" text-anchor="end" font-size="16" font-weight="650">47.2%</text>
+    <text x="48" y="323" font-size="15">PPR</text>
+    <rect x="194" y="307" width="171.69" height="22" rx="5" fill="#315caf"/>
+    <text x="533" y="323" text-anchor="end" font-size="16" font-weight="650">61.1%</text>
+    <text x="48" y="359" font-size="15">Hybrid</text>
+    <rect x="194" y="343" width="212.44" height="22" rx="5" fill="#315caf"/>
+    <text x="533" y="359" text-anchor="end" font-size="16" font-weight="650">75.6%</text>
+    <rect x="571" y="95" width="520" height="330" rx="14" fill="#ffffff" stroke="#d4dde9"/>
+    <text x="589" y="132" font-size="22" font-weight="700">Source Recall</text>
+    <path d="M 735 152 V 374" fill="none" stroke="#dce4ef"/>
+    <text x="735" y="399" text-anchor="middle" font-size="15" fill="#465875">0%</text>
+    <path d="M 805.25 152 V 374" fill="none" stroke="#dce4ef"/>
+    <text x="805.25" y="399" text-anchor="middle" font-size="15" fill="#465875">25%</text>
+    <path d="M 875.5 152 V 374" fill="none" stroke="#dce4ef"/>
+    <text x="875.5" y="399" text-anchor="middle" font-size="15" fill="#465875">50%</text>
+    <path d="M 945.75 152 V 374" fill="none" stroke="#dce4ef"/>
+    <text x="945.75" y="399" text-anchor="middle" font-size="15" fill="#465875">75%</text>
+    <path d="M 1016 152 V 374" fill="none" stroke="#dce4ef"/>
+    <text x="1016" y="399" text-anchor="middle" font-size="15" fill="#465875">100%</text>
+    <text x="589" y="179" font-size="15">Standard</text>
+    <rect x="735" y="163" width="148.37" height="22" rx="5" fill="#096b69"/>
+    <text x="1074" y="179" text-anchor="end" font-size="16" font-weight="650">52.8%</text>
+    <text x="589" y="215" font-size="15">Local + fallback</text>
+    <rect x="735" y="199" width="195.01" height="22" rx="5" fill="#096b69"/>
+    <text x="1074" y="215" text-anchor="end" font-size="16" font-weight="650">69.4%</text>
+    <text x="589" y="251" font-size="15">Global dynamic</text>
+    <rect x="735" y="235" width="163.82" height="22" rx="5" fill="#096b69"/>
+    <text x="1074" y="251" text-anchor="end" font-size="16" font-weight="650">58.3%</text>
+    <text x="589" y="287" font-size="15">DRIFT</text>
+    <rect x="735" y="271" width="202.88" height="22" rx="5" fill="#096b69"/>
+    <text x="1074" y="287" text-anchor="end" font-size="16" font-weight="650">72.2%</text>
+    <text x="589" y="323" font-size="15">PPR</text>
+    <rect x="735" y="307" width="223.68" height="22" rx="5" fill="#096b69"/>
+    <text x="1074" y="323" text-anchor="end" font-size="16" font-weight="650">79.6%</text>
+    <text x="589" y="359" font-size="15">Hybrid</text>
+    <rect x="735" y="343" width="260.21" height="22" rx="5" fill="#096b69"/>
+    <text x="1074" y="359" text-anchor="end" font-size="16" font-weight="650">92.6%</text>
+  </g>
+</svg>
